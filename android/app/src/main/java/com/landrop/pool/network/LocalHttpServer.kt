@@ -26,9 +26,12 @@ class LocalHttpServer(
     private val threadPool = Executors.newCachedThreadPool()
     private val sharedFiles = ConcurrentHashMap<String, SharedFile>()
     @Volatile
+    private var orderedFiles: List<SharedFile> = emptyList()
+    @Volatile
     private var isRunning = false
 
     fun updateFiles(files: List<SharedFile>) {
+        orderedFiles = files.toList()
         sharedFiles.clear()
         for (f in files) {
             sharedFiles[f.id] = f
@@ -71,6 +74,11 @@ class LocalHttpServer(
             val out = BufferedOutputStream(socket.getOutputStream())
 
             val requestLine = reader.readLine() ?: return
+            // Odczytaj pozostałe nagłówki HTTP do pustej linii, aby uniknąć resetu połączenia (TCP RST)
+            while (true) {
+                val hdr = reader.readLine()
+                if (hdr.isNullOrEmpty()) break
+            }
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
 
@@ -103,7 +111,7 @@ class LocalHttpServer(
 
     private fun servePoolJson(out: BufferedOutputStream) {
         val jsonArray = JSONArray()
-        for (f in sharedFiles.values) {
+        for (f in orderedFiles) {
             val obj = JSONObject()
             obj.put("id", f.id)
             obj.put("name", f.name)
@@ -165,7 +173,9 @@ class LocalHttpServer(
                 val headers = StringBuilder()
                 headers.append("HTTP/1.1 200 OK\r\n")
                 headers.append("Content-Type: ${item.mime}\r\n")
-                headers.append("Content-Length: ${item.size}\r\n")
+                if (item.size > 0L) {
+                    headers.append("Content-Length: ${item.size}\r\n")
+                }
                 headers.append("Content-Disposition: attachment; filename=\"$safeName\"\r\n")
                 headers.append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 headers.append("Access-Control-Allow-Origin: *\r\n")

@@ -212,6 +212,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } catch (e: Exception) {}
+        if (size <= 0L) {
+            try {
+                contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) {
+                        size = afd.length
+                    }
+                }
+            } catch (e: Exception) {}
+        }
         return Pair(name, size)
     }
 

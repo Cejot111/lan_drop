@@ -9,6 +9,7 @@ dwukierunkowa synchronizacja UDP Unicast + Broadcast + HTTP TCP sync.
 
 import sys
 import os
+import re
 import time
 import uuid
 import json
@@ -41,7 +42,9 @@ from PyQt6.QtWidgets import (
 BROADCAST_PORT = 45454
 DEFAULT_HTTP_PORT = 50505
 APP_NAME = "LAN DROP"
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
+MAX_CONCURRENT_DOWNLOADS = 3
+FILE_SAVE_LOCK = threading.Lock()
 
 def parse_version(v_str):
     try:
@@ -119,6 +122,30 @@ def get_download_folder():
     dl_path = Path.home() / "Downloads" / "LanDrop"
     dl_path.mkdir(parents=True, exist_ok=True)
     return dl_path
+
+def reserve_unique_path(base_dir: Path, raw_name: str, is_dir: bool = False) -> Path:
+    """Bezpiecznie rezerwuje unikalną nazwę pliku lub folderu bez wyścigów między wątkami."""
+    clean_name = os.path.basename(str(raw_name).replace("\\", "/").strip()) or "plik"
+    # Usuwamy znaki niedozwolone w systemie Windows
+    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clean_name).strip(". ") or "plik"
+    with FILE_SAVE_LOCK:
+        candidate = base_dir / clean_name
+        if is_dir:
+            counter = 1
+            while candidate.exists():
+                candidate = base_dir / f"{clean_name}_{counter}"
+                counter += 1
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        else:
+            stem = candidate.stem
+            suffix = candidate.suffix
+            counter = 1
+            while candidate.exists():
+                candidate = base_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+            candidate.touch()
+            return candidate
 
 
 # =====================================================================
@@ -1010,6 +1037,53 @@ class LanDiscovery(QThread):
         self.peers = {}
         self.known_peer_ips = set()
         self.lock = threading.Lock()
+        self._item_seq = {}
+        self._seq_counter = 0
+        self._last_emitted_snapshot = None
+
+    def _normalize_peer_files(self, peer_id, parsed_files):
+        """Utrzymuje stałą kolejność elementów per urządzenie, nawet jeśli Android/TCP zwraca losową kolejność HashMap."""
+        for f in parsed_files:
+            key = (peer_id, f.get("id") or f.get("name"))
+            if key not in self._item_seq:
+                self._seq_counter += 1
+                self._item_seq[key] = self._seq_counter
+        return sorted(
+            parsed_files,
+            key=lambda f: self._item_seq.get((peer_id, f.get("id") or f.get("name")), 0)
+        )
+
+    def _build_snapshot(self):
+        snap = []
+        for pid in sorted(self.peers.keys()):
+            p = self.peers[pid]
+            files_tup = tuple(
+                (
+                    f.get("id"),
+                    f.get("name"),
+                    f.get("size", 0),
+                    f.get("type", "file"),
+                    f.get("content"),
+                    f.get("file_count", 1),
+                    f.get("version"),
+                )
+                for f in p.get("files", [])
+            )
+            snap.append((
+                pid,
+                p.get("ip"),
+                p.get("port"),
+                p.get("deviceName"),
+                p.get("app_version"),
+                files_tup,
+            ))
+        return tuple(snap)
+
+    def _emit_if_changed(self):
+        snap = self._build_snapshot()
+        if snap != self._last_emitted_snapshot:
+            self._last_emitted_snapshot = snap
+            self.peers_updated.emit(dict(self.peers))
 
     def run(self):
         rx_thread = threading.Thread(target=self._listen_loop, daemon=True)
@@ -1118,16 +1192,21 @@ class LanDiscovery(QThread):
                     is_new = sender_ip not in self.known_peer_ips
                     self.known_peer_ips.add(sender_ip)
 
-                # Jeśli to nowe urządzenie, natychmiast odpowiedz pakietem unicast
+                # Jeśli to nowe urządzenie, natychmiast odpowiedz pakietem unicast i dociągnij pełną pulę po HTTP
                 if is_new:
                     self._send_beacon("beacon", target_ip=sender_ip)
+                    threading.Thread(
+                        target=self._fetch_peer_http,
+                        args=(sender_ip, msg.get("port", DEFAULT_HTTP_PORT), peer_id),
+                        daemon=True
+                    ).start()
 
                 msg_type = msg.get("type", "beacon")
                 with self.lock:
                     if msg_type == "farewell":
                         if peer_id in self.peers:
                             del self.peers[peer_id]
-                            self.peers_updated.emit(dict(self.peers))
+                            self._emit_if_changed()
                     else:
                         parsed_files = []
                         for f in msg.get("files", []):
@@ -1143,6 +1222,7 @@ class LanDiscovery(QThread):
                                 f_item["version"] = f["version"]
                             parsed_files.append(f_item)
 
+                        normalized = self._normalize_peer_files(peer_id, parsed_files)
                         self.peers[peer_id] = {
                             "last_seen": time.time(),
                             "ip": sender_ip,
@@ -1151,9 +1231,9 @@ class LanDiscovery(QThread):
                             "port": msg.get("port", DEFAULT_HTTP_PORT),
                             "version": msg.get("version", 1),
                             "app_version": msg.get("app_version"),
-                            "files": parsed_files
+                            "files": normalized
                         }
-                        self.peers_updated.emit(dict(self.peers))
+                        self._emit_if_changed()
             except socket.timeout:
                 continue
             except Exception:
@@ -1201,6 +1281,7 @@ class LanDiscovery(QThread):
                     parsed_files.append(f_item)
 
                 with self.lock:
+                    normalized = self._normalize_peer_files(pid, parsed_files)
                     self.peers[pid] = {
                         "last_seen": time.time(),
                         "ip": ip,
@@ -1209,27 +1290,23 @@ class LanDiscovery(QThread):
                         "port": port,
                         "version": data.get("version", 1),
                         "app_version": data.get("app_version"),
-                        "files": parsed_files
+                        "files": normalized
                     }
-                    self.peers_updated.emit(dict(self.peers))
+                    self._emit_if_changed()
         except Exception:
             pass
 
     def _prune_peers(self):
         now = time.time()
-        changed = False
         with self.lock:
             to_delete = []
             for pid, peer in self.peers.items():
-                if now - peer["last_seen"] > 8.0:
+                if now - peer["last_seen"] > 20.0:
                     to_delete.append(pid)
             for pid in to_delete:
                 del self.peers[pid]
-                changed = True
-
-        if changed:
-            with self.lock:
-                self.peers_updated.emit(dict(self.peers))
+            if to_delete:
+                self._emit_if_changed()
 
     def stop(self):
         self.running = False
@@ -1258,13 +1335,7 @@ class DownloadWorker(QThread):
 
     def run(self):
         if self.item_type == "folder":
-            target_folder = self.dest_dir / self.file_name
-            counter = 1
-            base_name = self.file_name
-            while target_folder.exists():
-                target_folder = self.dest_dir / f"{base_name}_{counter}"
-                counter += 1
-            target_folder.mkdir(parents=True, exist_ok=True)
+            target_folder = reserve_unique_path(self.dest_dir, self.file_name, is_dir=True)
 
             urls_to_try = [
                 f"http://{self.host_ip}:{self.host_port}/api/download/{self.file_id}?format=tar",
@@ -1350,18 +1421,11 @@ class DownloadWorker(QThread):
 
         # Pobieranie pojedynczego pliku
         url = f"http://{self.host_ip}:{self.host_port}/api/download/{self.file_id}"
-        save_path = self.dest_dir / self.file_name
-        counter = 1
-        base_stem = save_path.stem
-        suffix = save_path.suffix
-        while save_path.exists():
-            save_path = self.dest_dir / f"{base_stem}_{counter}{suffix}"
-            counter += 1
+        save_path = None
 
         try:
             req = urllib.request.Request(url)
             req.add_header("Cache-Control", "no-cache")
-            req.add_header("Connection", "close")
             req.add_header("Connection", "close")
             resp = urllib.request.urlopen(req, timeout=30)
             try:
@@ -1370,13 +1434,17 @@ class DownloadWorker(QThread):
             except Exception:
                 pass
 
+            save_path = reserve_unique_path(self.dest_dir, self.file_name, is_dir=False)
+
             with resp, open(save_path, "wb") as out_file:
-                total_bytes = int(resp.headers.get("Content-Length", self.file_size))
+                cl = resp.headers.get("Content-Length")
+                total_bytes = int(cl) if (cl and str(cl).isdigit() and int(cl) > 0) else self.file_size
                 downloaded = 0
-                chunk_size = 1024 * 1024  # 1 MB bufor dla maksymalnej przepustowości NVMe/SSD
+                chunk_size = 512 * 1024  # 512 KB bufor dla płynnych i responsywnych pasków postępu
                 start_time = time.time()
                 last_time = start_time
                 last_bytes = 0
+                emitted_first = False
 
                 while True:
                     chunk = resp.read(chunk_size)
@@ -1387,20 +1455,24 @@ class DownloadWorker(QThread):
 
                     now = time.time()
                     elapsed = now - last_time
-                    if elapsed >= 0.25:
-                        speed_mbps = ((downloaded - last_bytes) / (1024 * 1024)) / elapsed
+                    if not emitted_first or elapsed >= 0.2:
+                        speed_mbps = ((downloaded - last_bytes) / (1024 * 1024)) / max(0.05, elapsed)
                         last_time = now
                         last_bytes = downloaded
-                        self.progress.emit(self.file_id, downloaded, total_bytes, speed_mbps)
+                        emitted_first = True
+                        cur_total = total_bytes if total_bytes > 0 else downloaded
+                        self.progress.emit(self.file_id, downloaded, cur_total, speed_mbps)
 
                 total_elapsed = max(0.001, time.time() - start_time)
                 avg_speed = (downloaded / (1024 * 1024)) / total_elapsed
-                self.progress.emit(self.file_id, downloaded, total_bytes, avg_speed)
+                final_total = total_bytes if total_bytes > 0 else downloaded
+                self.progress.emit(self.file_id, downloaded, final_total, avg_speed)
                 self.finished.emit(self.file_id, str(save_path))
         except Exception as e:
-            if save_path.exists() and save_path.stat().st_size == 0:
+            if save_path and save_path.exists():
                 try:
-                    save_path.unlink()
+                    if save_path.stat().st_size == 0 or self.file_size > 0:
+                        save_path.unlink()
                 except Exception:
                     pass
             self.failed.emit(self.file_id, str(e))
@@ -1661,20 +1733,21 @@ class DropZoneWidget(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setContentsMargins(20, 28, 20, 28)
-        layout.setSpacing(6)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(4)
 
         self.icon_label = QLabel("📥")
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.icon_label.setStyleSheet("font-size: 34px; background: transparent;")
+        self.icon_label.setStyleSheet("font-size: 26px; background: transparent; border: none;")
 
         self.text_label = QLabel("PRZECIĄGNIJ I UPUŚĆ PLIKI LUB FOLDERY")
         self.text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.text_label.setStyleSheet("font-size: 14px; font-weight: 800; letter-spacing: 0.5px; color: #ffffff; background: transparent;")
+        self.text_label.setStyleSheet("font-size: 13px; font-weight: 800; letter-spacing: 0.4px; color: #ffffff; background: transparent; border: none;")
 
-        self.sub_label = QLabel("Możesz upuścić pliki lub całe foldery w dowolnym miejscu okna")
+        self.sub_label = QLabel("Możesz upuścić pliki lub foldery w dowolnym miejscu okna")
         self.sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sub_label.setStyleSheet("font-size: 12px; color: #71717a; background: transparent;")
+        self.sub_label.setWordWrap(True)
+        self.sub_label.setStyleSheet("font-size: 11px; color: #71717a; background: transparent; border: none;")
 
         layout.addWidget(self.icon_label)
         layout.addWidget(self.text_label)
@@ -1716,6 +1789,48 @@ class DropZoneWidget(QFrame):
             self.files_dropped.emit(paths)
 
 
+class ElidedLabel(QLabel):
+    """Etykieta automatycznie skracająca zbyt długie nazwy wielokropkiem, nie rozpychająca kontenera w poziomie."""
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setMinimumWidth(40)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def setText(self, text):
+        self._full_text = text or ""
+        self._apply_elide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self):
+        fm = self.fontMetrics()
+        w = max(40, self.width() - 2)
+        elided = fm.elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, w)
+        super().setText(elided)
+
+
+class CheckboxCell(QWidget):
+    """Kontener pola wyboru w tabeli umożliwiający wygodne kliknięcie w całą komórkę."""
+    def __init__(self, cb: QCheckBox, parent=None):
+        super().__init__(parent)
+        self.cb = cb
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(cb)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event):
+        if self.cb.isEnabled() and self.childAt(event.pos()) is not self.cb:
+            self.cb.toggle()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+
 # =====================================================================
 # GŁÓWNE OKNO APLIKACJI (PURE BLACK STEALTH DESIGN)
 # =====================================================================
@@ -1724,7 +1839,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
-        self.resize(1140, 750)
+        self.resize(1140, 740)
         self.setMinimumSize(940, 600)
 
         self.device_id = str(uuid.uuid4())[:8]
@@ -1736,7 +1851,16 @@ class MainWindow(QMainWindow):
         self.hotspot_started_by_us = False
         self.hotspot_worker = None
         self.active_downloads = {}
+        self.download_queue = []
+        self.transfers = {}
         self.row_checkboxes = []
+        self.checked_file_ids = set()
+        self._peer_first_seen = {}
+        self._item_first_seen = {}
+        self._seen_seq_counter = 0
+        self._last_net_struct = None
+        self._remote_row_items = []
+        self._splitter_initialized = False
 
         self.pool = PoolManager()
         self.server = LocalServer(self.pool, self.device_id, self.device_name)
@@ -1757,41 +1881,53 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(18, 18, 18, 18)
-        main_layout.setSpacing(14)
+        main_layout.setContentsMargins(14, 14, 14, 12)
+        main_layout.setSpacing(10)
 
-        # 1. Pasek górny (Dashboard Header)
+        # 1. Pasek górny (Dashboard Header) - używamy #HeaderBar aby obramowania nie przenikały na dzieci
         header = QFrame()
-        header.setStyleSheet("background-color: #09090b; border: 1px solid #27272a; border-radius: 12px;")
+        header.setObjectName("HeaderBar")
+        header.setStyleSheet("""
+            #HeaderBar {
+                background-color: #09090b;
+                border: 1px solid #27272a;
+                border-radius: 12px;
+            }
+        """)
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(18, 12, 18, 12)
-        h_layout.setSpacing(14)
+        h_layout.setContentsMargins(14, 10, 14, 10)
+        h_layout.setSpacing(8)
 
         # Logo i status
         title_box = QHBoxLayout()
-        title_box.setSpacing(10)
+        title_box.setSpacing(6)
         dot = QLabel("●")
-        dot.setStyleSheet("color: #10b981; font-size: 16px;")
+        dot.setStyleSheet("color: #10b981; font-size: 14px; background: transparent; border: none;")
         app_title = QLabel("LAN DROP")
-        app_title.setStyleSheet("font-size: 17px; font-weight: 900; letter-spacing: -0.5px; color: #ffffff;")
+        app_title.setStyleSheet("font-size: 16px; font-weight: 900; letter-spacing: -0.5px; color: #ffffff; background: transparent; border: none;")
+        app_title.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+
         self.ver_badge = QLabel(f"v{APP_VERSION}")
-        self.ver_badge.setStyleSheet("background-color: #18181b; color: #10b981; border: 1px solid #27272a; padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 800; font-family: monospace;")
+        self.ver_badge.setStyleSheet("background-color: #18181b; color: #10b981; border: 1px solid #27272a; padding: 4px 7px; border-radius: 6px; font-size: 11px; font-weight: 800; font-family: monospace;")
+        self.ver_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+
         title_box.addWidget(dot)
         title_box.addWidget(app_title)
         title_box.addWidget(self.ver_badge)
 
         self.ip_badge = QPushButton(f"🌐 {self.local_ip}:{self.server.port}")
         self.ip_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ip_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.ip_badge.setToolTip(f"Kliknij, aby skopiować link do przeglądarki (http://{self.local_ip}:{self.server.port})")
         self.ip_badge.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #10b981;
                 border: 1px solid #27272a;
-                padding: 4px 10px;
+                padding: 4px 8px;
                 border-radius: 6px;
                 font-family: monospace;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 700;
             }
             QPushButton:hover { background-color: #27272a; border-color: #10b981; }
@@ -1800,21 +1936,23 @@ class MainWindow(QMainWindow):
         title_box.addWidget(self.ip_badge)
 
         self.peers_badge = QLabel("Urządzenia: 0")
-        self.peers_badge.setStyleSheet("background-color: #18181b; color: #71717a; border: 1px solid #27272a; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;")
+        self.peers_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.peers_badge.setStyleSheet("background-color: #18181b; color: #a1a1aa; border: 1px solid #27272a; padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;")
         title_box.addWidget(self.peers_badge)
 
         # Przycisk ręcznego łączenia z IP (gdy router blokuje UDP broadcast)
-        self.connect_ip_btn = QPushButton("➕ Połącz z IP")
+        self.connect_ip_btn = QPushButton("➕ Połącz IP")
         self.connect_ip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.connect_ip_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.connect_ip_btn.setToolTip("Wpisz adres IP drugiego komputera lub telefonu (np. 192.168.1.11)")
         self.connect_ip_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 4px 10px;
+                padding: 4px 9px;
                 border-radius: 6px;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 700;
             }
             QPushButton:hover { background-color: #27272a; border-color: #10b981; color: #10b981; }
@@ -1825,86 +1963,88 @@ class MainWindow(QMainWindow):
         h_layout.addLayout(title_box)
         h_layout.addStretch()
 
-        # Przyciski akcji
+        # Przyciski akcji (kompaktowe i czytelne bez ucinania tekstu)
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(6)
 
-        # Przycisk: Szybki zrzut WWW (QR dla dowolnego telefonu)
-        self.web_btn = QPushButton("📱 Szybki zrzut (QR)")
+        self.web_btn = QPushButton("📱 Kod QR")
         self.web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.web_btn.setToolTip("Otwórz stronę wrzutni na telefonie bez instalacji aplikacji")
+        self.web_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.web_btn.setToolTip("Szybki zrzut (QR) – otwórz wrzutnię w przeglądarce telefonu")
         self.web_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 8px 16px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 700;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #27272a; border-color: #52525b; }
         """)
         self.web_btn.clicked.connect(self.show_web_dialog)
         actions.addWidget(self.web_btn)
 
-        # Przycisk: Hotspot Wi-Fi
-        self.hotspot_btn = QPushButton("📶 Hotspot Wi-Fi")
+        self.hotspot_btn = QPushButton("📶 Hotspot")
         self.hotspot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hotspot_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.hotspot_btn.setToolTip("Włącz lub wyłącz Hotspot Wi-Fi na laptopie")
         self.set_hotspot_btn_idle()
         self.hotspot_btn.clicked.connect(self.toggle_hotspot)
         actions.addWidget(self.hotspot_btn)
 
-        # Przycisk: Wystaw aktualizację
-        self.share_update_btn = QPushButton("🚀 Wystaw aktualizację")
+        self.share_update_btn = QPushButton("🚀 Aktualizuj")
         self.share_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.share_update_btn.setToolTip("Spakuj i udostępnij program jako aktualizację dla drugiego komputera")
+        self.share_update_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.share_update_btn.setToolTip("Spakuj i wystaw program jako aktualizację dla drugiego komputera")
         self.share_update_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 8px 14px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 700;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #27272a; border-color: #10b981; color: #10b981; }
         """)
         self.share_update_btn.clicked.connect(self.share_update_to_pool)
         actions.addWidget(self.share_update_btn)
 
-        # Przycisk: Otwórz pobrane
         dl_btn = QPushButton("📂 Pobrane")
         dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dl_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        dl_btn.setToolTip("Otwórz folder Pobrane/LanDrop")
         dl_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #27272a;
-                padding: 8px 14px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 600;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #27272a; }
         """)
         dl_btn.clicked.connect(self.open_downloads_folder)
         actions.addWidget(dl_btn)
 
-        # Przycisk: Zamknij (wyłącza hotspot i zamyka program)
         close_app_btn = QPushButton("✕")
         close_app_btn.setToolTip("Zamknij program (wyłącza hotspot Wi-Fi i zamyka)")
         close_app_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_app_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         close_app_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #71717a;
                 border: 1px solid #27272a;
-                padding: 8px 12px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 700;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #27272a; color: #ef4444; border-color: #ef4444; }
         """)
@@ -1916,19 +2056,20 @@ class MainWindow(QMainWindow):
 
         # Baner dostępnej aktualizacji programu w sieci
         self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
         self.update_banner.setStyleSheet("""
-            QFrame {
+            #UpdateBanner {
                 background-color: #064e3b;
                 border: 2px solid #10b981;
                 border-radius: 12px;
             }
         """)
         u_layout = QHBoxLayout(self.update_banner)
-        u_layout.setContentsMargins(18, 12, 18, 12)
-        u_layout.setSpacing(14)
+        u_layout.setContentsMargins(16, 10, 16, 10)
+        u_layout.setSpacing(12)
 
         self.update_banner_lbl = QLabel("⚡ WYKRYTO NOWĄ AKTUALIZACJĘ PROGRAMU W SIECI!")
-        self.update_banner_lbl.setStyleSheet("color: #ffffff; font-weight: 800; font-size: 13px; background: transparent;")
+        self.update_banner_lbl.setStyleSheet("color: #ffffff; font-weight: 800; font-size: 13px; background: transparent; border: none;")
         u_layout.addWidget(self.update_banner_lbl)
         u_layout.addStretch()
 
@@ -1939,8 +2080,8 @@ class MainWindow(QMainWindow):
                 background-color: #10b981;
                 color: #000000;
                 font-weight: 900;
-                font-size: 13px;
-                padding: 8px 20px;
+                font-size: 12px;
+                padding: 7px 16px;
                 border-radius: 8px;
                 border: none;
             }
@@ -1957,27 +2098,33 @@ class MainWindow(QMainWindow):
 
         # PANEL LEWY: TWOJA PULA
         left_panel = QFrame()
-        left_panel.setStyleSheet("background-color: #000000; border: 1px solid #1f1f23; border-radius: 14px;")
+        left_panel.setObjectName("PanelBox")
+        left_panel.setStyleSheet("#PanelBox { background-color: #000000; border: 1px solid #1f1f23; border-radius: 14px; }")
         left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(16, 16, 16, 16)
+        left_layout.setContentsMargins(14, 14, 14, 14)
         left_layout.setSpacing(10)
 
-        left_head = QHBoxLayout()
-        l_title = QLabel("TWOJA PULA (WYSTAWIONE DLA TELEFONU)")
-        l_title.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #a1a1aa;")
-        left_head.addWidget(l_title)
-        left_head.addStretch()
+        left_title_row = QHBoxLayout()
+        l_title = QLabel("TWOJA PULA (WYSTAWIONE DLA SIECI)")
+        l_title.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.8px; color: #a1a1aa; background: transparent; border: none;")
+        left_title_row.addWidget(l_title)
+        left_title_row.addStretch()
+        left_layout.addLayout(left_title_row)
 
-        # Przyciski szybkiego dodawania
+        # Osobny wiersz przycisków w lewym panelu, żeby nic nigdy nie nachodziło ani się nie ucinało
+        left_head = QHBoxLayout()
+        left_head.setSpacing(6)
+
         add_files_btn = QPushButton("➕ Dodaj pliki")
         add_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_files_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         add_files_btn.setStyleSheet("""
             QPushButton {
                 background-color: #ffffff;
                 color: #000000;
                 font-weight: 700;
                 font-size: 12px;
-                padding: 6px 14px;
+                padding: 6px 12px;
                 border-radius: 6px;
                 border: none;
             }
@@ -1988,13 +2135,14 @@ class MainWindow(QMainWindow):
 
         add_folder_btn = QPushButton("📁 Dodaj folder")
         add_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_folder_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         add_folder_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 font-weight: 700;
                 font-size: 12px;
-                padding: 6px 14px;
+                padding: 6px 12px;
                 border-radius: 6px;
                 border: 1px solid #27272a;
             }
@@ -2005,13 +2153,14 @@ class MainWindow(QMainWindow):
 
         add_link_btn = QPushButton("🔗 Dodaj link")
         add_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_link_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         add_link_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 font-weight: 700;
                 font-size: 12px;
-                padding: 6px 14px;
+                padding: 6px 12px;
                 border-radius: 6px;
                 border: 1px solid #27272a;
             }
@@ -2019,11 +2168,13 @@ class MainWindow(QMainWindow):
         """)
         add_link_btn.clicked.connect(self.prompt_add_link)
         left_head.addWidget(add_link_btn)
+        left_head.addStretch()
 
         left_layout.addLayout(left_head)
 
         # Strefa DropZone
         self.drop_zone = DropZoneWidget()
+        self.drop_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.drop_zone.files_dropped.connect(self.add_paths_to_pool)
         left_layout.addWidget(self.drop_zone)
 
@@ -2034,13 +2185,18 @@ class MainWindow(QMainWindow):
         self.my_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.my_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.my_table.verticalHeader().setVisible(False)
+        self.my_table.verticalHeader().setDefaultSectionSize(38)
+        self.my_table.setShowGrid(False)
+        self.my_table.setWordWrap(False)
+        self.my_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.my_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        left_layout.addWidget(self.my_table)
+        self.my_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        left_layout.addWidget(self.my_table, 1)
 
         # Pasek podsumowania lewego panelu
         left_foot = QHBoxLayout()
         self.my_summary_lbl = QLabel("W puli: 0 elementów")
-        self.my_summary_lbl.setStyleSheet("color: #71717a; font-size: 12px; font-weight: 500;")
+        self.my_summary_lbl.setStyleSheet("color: #71717a; font-size: 12px; font-weight: 500; background: transparent; border: none;")
 
         self.clear_my_pool_btn = QPushButton("Wyczyść pulę")
         self.clear_my_pool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2049,7 +2205,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ef4444;
                 border: 1px solid #27272a;
-                padding: 6px 14px;
+                padding: 5px 12px;
                 border-radius: 6px;
                 font-weight: 700;
                 font-size: 12px;
@@ -2063,29 +2219,37 @@ class MainWindow(QMainWindow):
         left_foot.addWidget(self.clear_my_pool_btn)
         left_layout.addLayout(left_foot)
 
-        # PANEL PRAWY: ELEMENTY W SIECI
+        # PANEL PRAWY: ELEMENTY W SIECI + PRZEWIJANY PANEL TRANSFERÓW
         right_panel = QFrame()
-        right_panel.setStyleSheet("background-color: #000000; border: 1px solid #1f1f23; border-radius: 14px;")
+        right_panel.setObjectName("PanelBox")
+        right_panel.setStyleSheet("#PanelBox { background-color: #000000; border: 1px solid #1f1f23; border-radius: 14px; }")
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(16, 16, 16, 16)
+        right_layout.setContentsMargins(14, 14, 14, 14)
         right_layout.setSpacing(10)
+
+        right_title_row = QHBoxLayout()
+        r_title = QLabel("PLIKI I LINKI W SIECI")
+        r_title.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.8px; color: #a1a1aa; background: transparent; border: none;")
+        right_title_row.addWidget(r_title)
+        right_title_row.addStretch()
+        self.net_count_lbl = QLabel("0 elementów")
+        self.net_count_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #71717a; background: transparent; border: none;")
+        right_title_row.addWidget(self.net_count_lbl)
+        right_layout.addLayout(right_title_row)
 
         right_head = QHBoxLayout()
         right_head.setSpacing(6)
-        r_title = QLabel("PLIKI I LINKI W SIECI")
-        r_title.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #a1a1aa;")
-        right_head.addWidget(r_title)
-        right_head.addStretch()
 
         self.select_all_btn = QPushButton("☑ Zaznacz wszystko")
         self.select_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.select_all_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.select_all_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 font-weight: 700;
                 font-size: 11px;
-                padding: 5px 10px;
+                padding: 6px 10px;
                 border-radius: 6px;
                 border: 1px solid #27272a;
             }
@@ -2094,32 +2258,36 @@ class MainWindow(QMainWindow):
         self.select_all_btn.clicked.connect(self.toggle_select_all)
         right_head.addWidget(self.select_all_btn)
 
-        self.dl_selected_btn = QPushButton("⬇ Pobierz zaznaczone")
+        self.dl_selected_btn = QPushButton("⬇ Zaznaczone (0)")
         self.dl_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dl_selected_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.dl_selected_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
-                color: #10b981;
+                color: #71717a;
                 font-weight: 700;
                 font-size: 11px;
-                padding: 5px 12px;
+                padding: 6px 10px;
                 border-radius: 6px;
                 border: 1px solid #27272a;
             }
-            QPushButton:hover { background-color: #27272a; border-color: #10b981; }
+            QPushButton:hover { background-color: #27272a; border-color: #10b981; color: #10b981; }
         """)
         self.dl_selected_btn.clicked.connect(self.download_selected)
         right_head.addWidget(self.dl_selected_btn)
 
+        right_head.addStretch()
+
         self.dl_all_btn = QPushButton("⬇ Pobierz wszystkie")
         self.dl_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dl_all_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.dl_all_btn.setStyleSheet("""
             QPushButton {
                 background-color: #ffffff;
                 color: #000000;
                 font-weight: 700;
                 font-size: 11px;
-                padding: 5px 14px;
+                padding: 6px 12px;
                 border-radius: 6px;
                 border: none;
             }
@@ -2130,36 +2298,134 @@ class MainWindow(QMainWindow):
 
         right_layout.addLayout(right_head)
 
+        # Pionowy splitter w prawym panelu: tabela zawsze czytelna u góry, scrollowane transfery na dole
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setHandleWidth(8)
+
         # Tabela sieciowa (5 kolumn: Checkbox, Urządzenie, Nazwa/Link, Rozmiar, Akcja)
         self.net_table = QTableWidget(0, 5)
+        self.net_table.setMinimumHeight(160)
         self.net_table.setHorizontalHeaderLabels(["", "Urządzenie", "Nazwa / Link WWW", "Rozmiar", "Akcja"])
-        self.net_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.net_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.net_table.setColumnWidth(0, 38)
         self.net_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.net_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.net_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.net_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.net_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.net_table.setColumnWidth(4, 112)
         self.net_table.verticalHeader().setVisible(False)
-        right_layout.addWidget(self.net_table)
+        self.net_table.verticalHeader().setDefaultSectionSize(42)
+        self.net_table.setShowGrid(False)
+        self.net_table.setWordWrap(False)
+        self.net_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.net_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.net_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.right_splitter.addWidget(self.net_table)
 
-        # Kontener na postęp pobierania
-        self.transfers_box = QVBoxLayout()
+        # Panel postępu pobierania (zbiorczy pasek + przewijana lista plików)
+        self.transfers_panel = QFrame()
+        self.transfers_panel.setObjectName("TransfersPanel")
+        self.transfers_panel.setMinimumHeight(160)
+        self.transfers_panel.setStyleSheet("""
+            #TransfersPanel {
+                background-color: #070709;
+                border: 1px solid #27272a;
+                border-radius: 10px;
+            }
+        """)
+        tp_layout = QVBoxLayout(self.transfers_panel)
+        tp_layout.setContentsMargins(12, 10, 12, 10)
+        tp_layout.setSpacing(8)
+
+        tp_head = QHBoxLayout()
+        tp_head.setSpacing(8)
+        self.transfers_title_lbl = QLabel("⬇ POBIERANIE")
+        self.transfers_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.5px; color: #ffffff; background: transparent; border: none;")
+        tp_head.addWidget(self.transfers_title_lbl)
+
+        tp_head.addStretch()
+
+        self.transfers_stats_lbl = QLabel("0 / 0")
+        self.transfers_stats_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #10b981; font-family: monospace; background: transparent; border: none;")
+        tp_head.addWidget(self.transfers_stats_lbl)
+
+        self.clear_transfers_btn = QPushButton("Wyczyść ukończone")
+        self.clear_transfers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_transfers_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #18181b;
+                color: #a1a1aa;
+                border: 1px solid #27272a;
+                padding: 3px 8px;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #27272a; color: #ffffff; }
+        """)
+        self.clear_transfers_btn.clicked.connect(self.clear_completed_transfers)
+        tp_head.addWidget(self.clear_transfers_btn)
+        tp_layout.addLayout(tp_head)
+
+        # Zbiorczy główny pasek postępu dla całej paczki plików
+        self.batch_pbar = QProgressBar()
+        self.batch_pbar.setRange(0, 100)
+        self.batch_pbar.setValue(0)
+        self.batch_pbar.setTextVisible(False)
+        self.batch_pbar.setFixedHeight(8)
+        self.batch_pbar.setStyleSheet("""
+            QProgressBar {
+                border: none;
+                border-radius: 4px;
+                background-color: #18181b;
+            }
+            QProgressBar::chunk {
+                background-color: #10b981;
+                border-radius: 4px;
+            }
+        """)
+        tp_layout.addWidget(self.batch_pbar)
+
+        # Przewijana lista pojedynczych transferów
+        self.transfers_scroll = QScrollArea()
+        self.transfers_scroll.setWidgetResizable(True)
+        self.transfers_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.transfers_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.transfers_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; } QWidget#TransfersListWrap { background: transparent; border: none; }")
+
+        transfers_wrap = QWidget()
+        transfers_wrap.setObjectName("TransfersListWrap")
+        self.transfers_box = QVBoxLayout(transfers_wrap)
+        self.transfers_box.setContentsMargins(0, 0, 4, 0)
         self.transfers_box.setSpacing(6)
-        right_layout.addLayout(self.transfers_box)
+        self.transfers_box.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.transfers_scroll.setWidget(transfers_wrap)
+        tp_layout.addWidget(self.transfers_scroll, 1)
+
+        self.transfers_panel.setVisible(False)
+        self.right_splitter.addWidget(self.transfers_panel)
+        self.right_splitter.setStretchFactor(0, 3)
+        self.right_splitter.setStretchFactor(1, 2)
+        self.right_splitter.setSizes([340, 210])
+
+        right_layout.addWidget(self.right_splitter, 1)
 
         splitter.addWidget(left_panel)
         splitter.addWidget(right_panel)
-        splitter.setSizes([520, 600])
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 6)
+        splitter.setSizes([440, 680])
         main_layout.addWidget(splitter, 1)
 
         # 3. Pasek statusu
         status_bar = QHBoxLayout()
         self.status_lbl = QLabel("Gotowy. Przeciągnij pliki do lewego panelu lub kliknij 'Dodaj link'.")
-        self.status_lbl.setStyleSheet("color: #71717a; font-size: 12px;")
-        status_bar.addWidget(self.status_lbl)
-        status_bar.addStretch()
+        self.status_lbl.setMinimumWidth(100)
+        self.status_lbl.setStyleSheet("color: #71717a; font-size: 12px; background: transparent; border: none;")
+        status_bar.addWidget(self.status_lbl, 1)
 
         tip_lbl = QLabel("Elementy znikną z sieci po zamknięciu programu")
-        tip_lbl.setStyleSheet("color: #52525b; font-size: 11px;")
+        tip_lbl.setStyleSheet("color: #52525b; font-size: 11px; background: transparent; border: none;")
         status_bar.addWidget(tip_lbl)
 
         main_layout.addLayout(status_bar)
@@ -2174,8 +2440,13 @@ class MainWindow(QMainWindow):
                 border: 1px solid #27272a;
                 border-radius: 8px;
                 color: #ffffff;
-                gridline-color: #1f1f23;
+                gridline-color: #18181b;
                 selection-background-color: #18181b;
+                outline: none;
+            }
+            QTableWidget::item {
+                padding: 4px 8px;
+                border-bottom: 1px solid #141417;
             }
             QHeaderView::section {
                 background-color: #121214;
@@ -2190,13 +2461,16 @@ class MainWindow(QMainWindow):
             }
             QScrollBar:vertical {
                 border: none;
-                background: #000000;
+                background: #09090b;
                 width: 8px;
             }
             QScrollBar::handle:vertical {
                 background: #27272a;
                 border-radius: 4px;
                 min-height: 20px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #3f3f46;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
@@ -2211,31 +2485,31 @@ class MainWindow(QMainWindow):
     # =================================================================
 
     def set_hotspot_btn_idle(self):
-        self.hotspot_btn.setText("📶 Hotspot Wi-Fi")
+        self.hotspot_btn.setText("📶 Hotspot")
         self.hotspot_btn.setStyleSheet("""
             QPushButton {
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #27272a;
-                padding: 8px 14px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 600;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #27272a; }
         """)
 
     def set_hotspot_btn_active(self):
-        self.hotspot_btn.setText("⏹️ Wyłącz Hotspot")
+        self.hotspot_btn.setText("⏹ Wyłącz Hotspot")
         self.hotspot_btn.setStyleSheet("""
             QPushButton {
                 background-color: #ef4444;
                 color: #ffffff;
                 border: none;
-                padding: 8px 14px;
+                padding: 6px 10px;
                 border-radius: 8px;
                 font-weight: 700;
-                font-size: 13px;
+                font-size: 12px;
             }
             QPushButton:hover { background-color: #dc2626; }
         """)
@@ -2413,6 +2687,7 @@ class MainWindow(QMainWindow):
                         parsed_files.append(f_item)
 
                     with self.discovery.lock:
+                        normalized = self.discovery._normalize_peer_files(pid, parsed_files)
                         self.discovery.peers[pid] = {
                             "last_seen": time.time(),
                             "ip": ip,
@@ -2421,9 +2696,9 @@ class MainWindow(QMainWindow):
                             "port": port,
                             "version": data.get("version", 1),
                             "app_version": data.get("app_version"),
-                            "files": parsed_files
+                            "files": normalized
                         }
-                        self.discovery.peers_updated.emit(dict(self.discovery.peers))
+                        self.discovery._emit_if_changed()
 
                     dev_name = data.get("deviceName", ip)
                     file_cnt = len(parsed_files)
@@ -2706,7 +2981,7 @@ class MainWindow(QMainWindow):
                 QPushButton:hover { color: #ef4444; }
             """)
             del_btn.clicked.connect(lambda _, fid=f["id"]: self.remove_from_my_pool(fid))
-            self.my_table.setCellWidget(row, 2, del_btn)
+            self._clear_and_set_cell_widget(self.my_table, row, 2, del_btn)
 
         folders_count = sum(1 for f in files if f.get("type") == "folder")
         updates_count = sum(1 for f in files if f.get("type") == "update")
@@ -2734,20 +3009,35 @@ class MainWindow(QMainWindow):
     def on_peers_updated(self, peers):
         self.peers_badge.setText(f"Urządzenia: {len(peers)}")
 
-        previously_checked_ids = {
-            item["file"]["id"]
-            for cb, item in self.row_checkboxes
-            if cb.isChecked()
-        }
+        # Stale kolejności urządzeń i plików: dzięki temu elementy nigdy nie przeskakują między sobą
+        for pid in peers:
+            if pid not in self._peer_first_seen:
+                self._seen_seq_counter += 1
+                self._peer_first_seen[pid] = self._seen_seq_counter
+
+        ordered_pids = sorted(peers.keys(), key=lambda pid: self._peer_first_seen.get(pid, 0))
 
         all_remote_files = []
         update_item_found = None
 
-        for pid, peer in peers.items():
+        for pid in ordered_pids:
+            peer = peers[pid]
             device_name = peer.get("deviceName", "Nieznane")
             ip = peer.get("ip")
             port = peer.get("port")
-            for f in peer.get("files", []):
+            raw_files = peer.get("files", [])
+            for f in raw_files:
+                fkey = (pid, f.get("id") or f.get("name"))
+                if fkey not in self._item_first_seen:
+                    self._seen_seq_counter += 1
+                    self._item_first_seen[fkey] = self._seen_seq_counter
+
+            sorted_files = sorted(
+                raw_files,
+                key=lambda f: self._item_first_seen.get((pid, f.get("id") or f.get("name")), 0)
+            )
+
+            for f in sorted_files:
                 item_data = {
                     "deviceId": pid,
                     "deviceName": device_name,
@@ -2781,228 +3071,436 @@ class MainWindow(QMainWindow):
         else:
             self.update_banner.setVisible(False)
 
-        self.net_table.setRowCount(len(all_remote_files))
-        self.row_checkboxes.clear()
+        self.net_count_lbl.setText(f"{len(all_remote_files)} elementów")
+        self._remote_row_items = all_remote_files
 
-        for row, item in enumerate(all_remote_files):
-            f = item["file"]
-            fid = f["id"]
-            ftype = f.get("type", "file")
-            is_link = ftype == "link"
-            is_folder = ftype == "folder"
-            is_update = ftype == "update" or "landrop_update" in f.get("name", "").lower()
-            link_url = f.get("content") or f.get("name")
+        new_struct = tuple(
+            (
+                it["deviceId"],
+                it["deviceName"],
+                it["ip"],
+                it["port"],
+                it["file"].get("id"),
+                it["file"].get("name"),
+                it["file"].get("size", 0),
+                it["file"].get("type", "file"),
+                it["file"].get("content"),
+                it["file"].get("file_count", 1),
+                it["file"].get("version"),
+            )
+            for it in all_remote_files
+        )
 
-            # Kolumna 0: Checkbox
-            chk_widget = QWidget()
-            chk_lay = QHBoxLayout(chk_widget)
-            chk_lay.setContentsMargins(6, 0, 6, 0)
-            chk_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cb = QCheckBox()
-            cb.setStyleSheet("""
-                QCheckBox::indicator {
-                    width: 16px;
-                    height: 16px;
-                    border: 1px solid #3f3f46;
-                    border-radius: 4px;
-                    background: #18181b;
+        # Jeśli lista plików nie uległa zmianie, nie przebudowujemy wierszy ani checkboxów!
+        if new_struct == self._last_net_struct:
+            self._update_selection_buttons()
+            return
+
+        self._last_net_struct = new_struct
+        v_scroll = self.net_table.verticalScrollBar().value()
+
+        self.net_table.setUpdatesEnabled(False)
+        try:
+            self.net_table.setRowCount(len(all_remote_files))
+            self.row_checkboxes.clear()
+
+            for row, item in enumerate(all_remote_files):
+                f = item["file"]
+                fid = f["id"]
+                ftype = f.get("type", "file")
+                is_link = ftype == "link"
+                is_folder = ftype == "folder"
+                is_update = ftype == "update" or "landrop_update" in f.get("name", "").lower()
+
+                # Kolumna 0: Checkbox (wygodna komórka bez gubienia kliknięć)
+                cb = QCheckBox()
+                cb.setStyleSheet("""
+                    QCheckBox { background: transparent; border: none; }
+                    QCheckBox::indicator {
+                        width: 18px;
+                        height: 18px;
+                        border: 1px solid #3f3f46;
+                        border-radius: 5px;
+                        background: #18181b;
+                    }
+                    QCheckBox::indicator:hover {
+                        border-color: #10b981;
+                    }
+                    QCheckBox::indicator:checked {
+                        background-color: #10b981;
+                        border-color: #10b981;
+                    }
+                """)
+                if is_link or is_update:
+                    cb.setEnabled(False)
+                    cb.setVisible(False)
+                else:
+                    cb.blockSignals(True)
+                    cb.setChecked(fid in self.checked_file_ids)
+                    cb.blockSignals(False)
+                    cb.toggled.connect(lambda checked, file_id=fid: self._on_checkbox_toggled(file_id, checked))
+                    self.row_checkboxes.append((cb, item))
+
+                chk_cell = CheckboxCell(cb)
+                self._clear_and_set_cell_widget(self.net_table, row, 0, chk_cell)
+
+                # Kolumna 1: Urządzenie
+                dev_item = QTableWidgetItem(item["deviceName"])
+                dev_item.setToolTip(f"{item['deviceName']} ({item['ip']}:{item['port']})")
+                self.net_table.setItem(row, 1, dev_item)
+
+                # Kolumna 2: Nazwa
+                if is_link:
+                    prefix = "🔗 "
+                elif is_folder:
+                    prefix = "📁 "
+                elif is_update:
+                    prefix = "🚀 [AKTUALIZACJA] "
+                else:
+                    prefix = "📄 "
+                name_item = QTableWidgetItem(prefix + f["name"])
+                name_item.setToolTip(f["name"])
+                self.net_table.setItem(row, 2, name_item)
+
+                # Kolumna 3: Rozmiar
+                if is_link:
+                    size_text = "Link WWW"
+                elif is_folder:
+                    size_text = f"{format_size(f['size'])} ({f.get('file_count', 0)} pl.)"
+                elif is_update:
+                    size_text = f"{format_size(f['size'])} (v{f.get('version', '')})"
+                else:
+                    size_text = format_size(f["size"])
+                size_item = QTableWidgetItem(size_text)
+                size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.net_table.setItem(row, 3, size_item)
+
+                # Kolumna 4: Akcja
+                self._set_net_action_widget(row, item)
+        finally:
+            self.net_table.setUpdatesEnabled(True)
+            self.net_table.verticalScrollBar().setValue(v_scroll)
+
+        self._update_selection_buttons()
+
+    def _clear_and_set_cell_widget(self, table, row, col, widget):
+        old = table.cellWidget(row, col)
+        if old is not None:
+            table.removeCellWidget(row, col)
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
+        table.setCellWidget(row, col, widget)
+
+    def _set_net_action_widget(self, row, item):
+        f = item["file"]
+        fid = f["id"]
+        ftype = f.get("type", "file")
+        is_link = ftype == "link"
+        is_folder = ftype == "folder"
+        is_update = ftype == "update" or "landrop_update" in f.get("name", "").lower()
+        link_url = f.get("content") or f.get("name")
+
+        act_box = QWidget()
+        act_box.setStyleSheet("background: transparent; border: none;")
+        act_lay = QHBoxLayout(act_box)
+        act_lay.setContentsMargins(4, 3, 4, 3)
+        act_lay.setSpacing(4)
+        act_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        if is_link:
+            open_btn = QPushButton("Otwórz")
+            open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            open_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #ffffff;
+                    color: #000000;
+                    font-weight: 700;
+                    padding: 4px 8px;
+                    border-radius: 6px;
+                    border: none;
+                    font-size: 11px;
                 }
-                QCheckBox::indicator:hover {
-                    border-color: #10b981;
-                }
-                QCheckBox::indicator:checked {
-                    background-color: #10b981;
-                    border-color: #10b981;
-                }
+                QPushButton:hover { background-color: #e4e4e7; }
             """)
-            if is_link or is_update:
-                cb.setEnabled(False)
-                cb.setVisible(False)
-            else:
-                cb.setChecked(fid in previously_checked_ids)
-                self.row_checkboxes.append((cb, item))
-            chk_lay.addWidget(cb)
-            self.net_table.setCellWidget(row, 0, chk_widget)
+            open_btn.clicked.connect(lambda _, u=link_url: self.open_link(u))
 
-            # Kolumna 1: Urządzenie
-            dev_item = QTableWidgetItem(item["deviceName"])
-            self.net_table.setItem(row, 1, dev_item)
+            copy_btn = QPushButton("📋")
+            copy_btn.setToolTip("Kopiuj link do schowka")
+            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            copy_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #18181b;
+                    color: #ffffff;
+                    padding: 4px 6px;
+                    border-radius: 6px;
+                    border: 1px solid #27272a;
+                    font-size: 11px;
+                }
+                QPushButton:hover { background-color: #27272a; }
+            """)
+            copy_btn.clicked.connect(lambda _, u=link_url: self.copy_link(u))
 
-            # Kolumna 2: Nazwa
-            if is_link:
-                prefix = "🔗 "
-            elif is_folder:
-                prefix = "📁 "
-            elif is_update:
-                prefix = "🚀 [AKTUALIZACJA] "
-            else:
-                prefix = "📄 "
-            name_item = QTableWidgetItem(prefix + f["name"])
-            name_item.setToolTip(f["name"])
-            self.net_table.setItem(row, 2, name_item)
+            act_lay.addWidget(open_btn)
+            act_lay.addWidget(copy_btn)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+            return
 
-            # Kolumna 3: Rozmiar
-            if is_link:
-                size_text = "Link WWW"
-            elif is_folder:
-                size_text = f"{format_size(f['size'])} ({f.get('file_count', 0)} pl.)"
-            elif is_update:
-                size_text = f"{format_size(f['size'])} (v{f.get('version', '')})"
-            else:
-                size_text = format_size(f["size"])
-            size_item = QTableWidgetItem(size_text)
-            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.net_table.setItem(row, 3, size_item)
+        if is_update:
+            upd_ver = f.get("version")
+            if not upd_ver:
+                m = re.search(r"v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)", f.get("name", ""))
+                upd_ver = m.group(1) if m else APP_VERSION
 
-            # Kolumna 4: Akcja
-            if is_link:
-                act_box = QWidget()
-                act_lay = QHBoxLayout(act_box)
-                act_lay.setContentsMargins(0, 0, 0, 0)
-                act_lay.setSpacing(6)
-
-                open_btn = QPushButton("🌐 Otwórz")
-                open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                open_btn.setStyleSheet("""
+            if parse_version(upd_ver) > parse_version(APP_VERSION):
+                upd_btn = QPushButton(f"⚡ Wgraj v{upd_ver}")
+                upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                upd_btn.setStyleSheet("""
                     QPushButton {
-                        background-color: #ffffff;
+                        background-color: #10b981;
                         color: #000000;
-                        font-weight: 700;
-                        padding: 5px 12px;
+                        font-weight: 800;
+                        padding: 4px 8px;
                         border-radius: 6px;
                         border: none;
-                        font-size: 12px;
+                        font-size: 11px;
                     }
-                    QPushButton:hover { background-color: #e4e4e7; }
+                    QPushButton:hover { background-color: #34d399; }
                 """)
-                open_btn.clicked.connect(lambda _, u=link_url: self.open_link(u))
-
-                copy_btn = QPushButton("📋")
-                copy_btn.setToolTip("Kopiuj link do schowka")
-                copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                copy_btn.setStyleSheet("""
+                upd_btn.clicked.connect(lambda _, it=item: self.install_update(it))
+            else:
+                upd_btn = QPushButton(f"✓ v{APP_VERSION}")
+                upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                upd_btn.setToolTip("Posiadasz tę wersję. Kliknij, aby wgrać ponownie.")
+                upd_btn.setStyleSheet("""
                     QPushButton {
                         background-color: #18181b;
-                        color: #ffffff;
-                        padding: 5px 8px;
+                        color: #a1a1aa;
+                        font-weight: 600;
+                        padding: 4px 8px;
                         border-radius: 6px;
                         border: 1px solid #27272a;
-                        font-size: 12px;
+                        font-size: 11px;
                     }
-                    QPushButton:hover { background-color: #27272a; }
+                    QPushButton:hover { background-color: #27272a; color: #10b981; border-color: #10b981; }
                 """)
-                copy_btn.clicked.connect(lambda _, u=link_url: self.copy_link(u))
+                upd_btn.clicked.connect(lambda _, it=item: self.install_update(it, force=True))
+            act_lay.addWidget(upd_btn)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+            return
 
-                act_lay.addWidget(open_btn)
-                act_lay.addWidget(copy_btn)
-                self.net_table.setCellWidget(row, 4, act_box)
+        tr = self.transfers.get(fid)
+        if tr and tr["status"] == "queued":
+            q_lbl = QLabel("⏳ W kolejce")
+            q_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            q_lbl.setStyleSheet("color: #a1a1aa; font-weight: 700; font-size: 11px; background: transparent; border: none;")
+            act_lay.addWidget(q_lbl)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+        elif tr and tr["status"] == "downloading":
+            pct = int((tr["done"] / tr["total"]) * 100) if tr["total"] > 0 else 0
+            dl_lbl = QLabel(f"⬇ {pct}%")
+            dl_lbl.setObjectName("PctLabel")
+            dl_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            dl_lbl.setStyleSheet("color: #10b981; font-weight: 800; font-size: 12px; font-family: monospace; background: transparent; border: none;")
+            act_lay.addWidget(dl_lbl)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+        elif tr and tr["status"] == "done":
+            done_btn = QPushButton("✓ Pobrano")
+            done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            done_btn.setToolTip("Plik został pobrany. Kliknij, aby pobrać ponownie.")
+            done_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #064e3b;
+                    color: #34d399;
+                    font-weight: 700;
+                    padding: 4px 10px;
+                    border-radius: 6px;
+                    border: 1px solid #10b981;
+                    font-size: 11px;
+                }
+                QPushButton:hover { background-color: #10b981; color: #000000; }
+            """)
+            done_btn.clicked.connect(lambda _, it=item: self.start_download(it, force_requeue=True))
+            act_lay.addWidget(done_btn)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+        elif tr and tr["status"] == "error":
+            retry_btn = QPushButton("⚠ Ponów")
+            retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            retry_btn.setToolTip(f"Błąd: {tr.get('err', '')}\nKliknij, aby spróbować ponownie.")
+            retry_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #450a0a;
+                    color: #f87171;
+                    font-weight: 700;
+                    padding: 4px 10px;
+                    border-radius: 6px;
+                    border: 1px solid #ef4444;
+                    font-size: 11px;
+                }
+                QPushButton:hover { background-color: #ef4444; color: #ffffff; }
+            """)
+            retry_btn.clicked.connect(lambda _, it=item: self.start_download(it, force_requeue=True))
+            act_lay.addWidget(retry_btn)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
+        else:
+            btn_label = "⬇ Folder" if is_folder else "⬇ Pobierz"
+            dl_btn = QPushButton(btn_label)
+            dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dl_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #ffffff;
+                    color: #000000;
+                    font-weight: 700;
+                    padding: 4px 10px;
+                    border-radius: 6px;
+                    border: none;
+                    font-size: 11px;
+                }
+                QPushButton:hover { background-color: #e4e4e7; }
+            """)
+            dl_btn.clicked.connect(lambda _, it=item: self.start_download(it, force_requeue=True))
+            act_lay.addWidget(dl_btn)
+            self._clear_and_set_cell_widget(self.net_table, row, 4, act_box)
 
-            elif is_update:
-                upd_ver = f.get("version")
-                if not upd_ver:
-                    m = re.search(r"v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)", f.get("name", ""))
-                    upd_ver = m.group(1) if m else APP_VERSION
+    def _update_net_action_cell_for_id(self, file_id):
+        for row, item in enumerate(self._remote_row_items):
+            if item["file"].get("id") == file_id:
+                self._set_net_action_widget(row, item)
 
-                if parse_version(upd_ver) > parse_version(APP_VERSION):
-                    upd_btn = QPushButton(f"⚡ Wgraj (v{upd_ver})")
-                    upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                    upd_btn.setStyleSheet("""
-                        QPushButton {
-                            background-color: #10b981;
-                            color: #000000;
-                            font-weight: 800;
-                            padding: 6px 14px;
-                            border-radius: 6px;
-                            border: none;
-                            font-size: 12px;
-                        }
-                        QPushButton:hover { background-color: #34d399; }
-                    """)
-                    upd_btn.clicked.connect(lambda _, item=item: self.install_update(item))
-                else:
-                    upd_btn = QPushButton(f"✓ v{APP_VERSION} (Wgraj ponownie)")
-                    upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                    upd_btn.setToolTip("Posiadasz tę wersję. Kliknij, jeśli chcesz wgrać ponownie / naprawić pliki.")
-                    upd_btn.setStyleSheet("""
-                        QPushButton {
-                            background-color: #18181b;
-                            color: #a1a1aa;
-                            font-weight: 600;
-                            padding: 6px 12px;
-                            border-radius: 6px;
-                            border: 1px solid #27272a;
-                            font-size: 11px;
-                        }
-                        QPushButton:hover { background-color: #27272a; color: #10b981; border-color: #10b981; }
-                    """)
-                    upd_btn.clicked.connect(lambda _, item=item: self.install_update(item, force=True))
-                self.net_table.setCellWidget(row, 4, upd_btn)
+    def _on_checkbox_toggled(self, file_id, checked):
+        if checked:
+            self.checked_file_ids.add(file_id)
+        else:
+            self.checked_file_ids.discard(file_id)
+        self._update_selection_buttons()
 
-            else:
-                if fid in self.active_downloads:
-                    status_lbl = QLabel("Pobieranie...")
-                    status_lbl.setStyleSheet("color: #10b981; font-weight: bold;")
-                    self.net_table.setCellWidget(row, 4, status_lbl)
-                else:
-                    btn_label = "⬇ Pobierz folder" if is_folder else "⬇ Pobierz"
-                    dl_btn = QPushButton(btn_label)
-                    dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                    dl_btn.setStyleSheet("""
-                        QPushButton {
-                            background-color: #ffffff;
-                            color: #000000;
-                            font-weight: 700;
-                            padding: 6px 14px;
-                            border-radius: 6px;
-                            border: none;
-                            font-size: 12px;
-                        }
-                        QPushButton:hover { background-color: #e4e4e7; }
-                    """)
-                    dl_btn.clicked.connect(lambda _, item=item: self.start_download(item))
-                    self.net_table.setCellWidget(row, 4, dl_btn)
+    def _update_selection_buttons(self):
+        downloadable = [
+            (cb, item) for cb, item in self.row_checkboxes
+            if item["file"].get("type") not in ("link", "update")
+        ]
+        total_dl = len(downloadable)
+        checked_cnt = sum(1 for cb, _ in downloadable if cb.isChecked())
+
+        if total_dl > 0 and checked_cnt == total_dl:
+            self.select_all_btn.setText("☐ Odznacz wszystko")
+        else:
+            self.select_all_btn.setText("☑ Zaznacz wszystko")
+
+        self.dl_selected_btn.setText(f"⬇ Zaznaczone ({checked_cnt})")
+        if checked_cnt > 0:
+            self.dl_selected_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #064e3b;
+                    color: #34d399;
+                    font-weight: 700;
+                    font-size: 11px;
+                    padding: 6px 10px;
+                    border-radius: 6px;
+                    border: 1px solid #10b981;
+                }
+                QPushButton:hover { background-color: #10b981; color: #000000; }
+            """)
+        else:
+            self.dl_selected_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #18181b;
+                    color: #71717a;
+                    font-weight: 700;
+                    font-size: 11px;
+                    padding: 6px 10px;
+                    border-radius: 6px;
+                    border: 1px solid #27272a;
+                }
+                QPushButton:hover { background-color: #27272a; border-color: #10b981; color: #10b981; }
+            """)
+
+        self.dl_all_btn.setText(f"⬇ Pobierz wszystkie ({total_dl})" if total_dl > 0 else "⬇ Pobierz wszystkie")
 
     def toggle_select_all(self):
-        downloadable_cbs = [cb for cb, item in self.row_checkboxes if item["file"].get("type") not in ("link", "update")]
+        downloadable_cbs = [
+            (cb, item) for cb, item in self.row_checkboxes
+            if item["file"].get("type") not in ("link", "update")
+        ]
         if not downloadable_cbs:
             self.status_lbl.setText("Brak plików ani folderów do zaznaczenia w sieci.")
             return
 
-        all_checked = all(cb.isChecked() for cb in downloadable_cbs)
+        all_checked = all(cb.isChecked() for cb, _ in downloadable_cbs)
         new_state = not all_checked
-        for cb in downloadable_cbs:
+        for cb, item in downloadable_cbs:
+            fid = item["file"]["id"]
+            cb.blockSignals(True)
             cb.setChecked(new_state)
+            cb.blockSignals(False)
+            if new_state:
+                self.checked_file_ids.add(fid)
+            else:
+                self.checked_file_ids.discard(fid)
 
+        self._update_selection_buttons()
         if new_state:
-            self.select_all_btn.setText("☐ Odznacz wszystko")
-            self.status_lbl.setText(f"Zaznaczono wszystkie elementy ({len(downloadable_cbs)}). Kliknij 'Pobierz zaznaczone'.")
+            self.status_lbl.setText(f"Zaznaczono wszystkie elementy ({len(downloadable_cbs)}). Kliknij 'Zaznaczone'.")
         else:
-            self.select_all_btn.setText("☑ Zaznacz wszystko")
             self.status_lbl.setText("Odznaczono wszystkie elementy.")
 
     def download_selected(self):
-        selected_items = [item for cb, item in self.row_checkboxes if cb.isChecked() and item["file"].get("type") not in ("link", "update")]
+        selected_items = [
+            item for cb, item in self.row_checkboxes
+            if cb.isChecked() and item["file"].get("type") not in ("link", "update")
+        ]
         if not selected_items:
             QMessageBox.information(self, "Pobieranie", "Zaznacz pliki lub foldery, które chcesz pobrać, lub kliknij 'Pobierz wszystkie'.")
             return
         self.download_batch(selected_items)
 
     def download_all(self):
-        all_items = [item for _, item in self.row_checkboxes if item["file"].get("type") not in ("link", "update")]
+        all_items = [
+            item for _, item in self.row_checkboxes
+            if item["file"].get("type") not in ("link", "update")
+        ]
         if not all_items:
             QMessageBox.information(self, "Pobieranie", "Brak plików lub folderów w sieci do pobrania.")
             return
         self.download_batch(all_items)
 
     def download_batch(self, items):
-        count = len(items)
-        started = 0
+        to_queue = []
+        already_done = []
         for it in items:
             fid = it["file"]["id"]
-            if fid not in self.active_downloads:
-                self.start_download(it)
-                started += 1
-        self.status_lbl.setText(f"Rozpoczęto pobieranie {started} z {count} elementów do folderu Downloads/LanDrop (bez pakowania).")
+            tr = self.transfers.get(fid)
+            if tr and tr["status"] in ("queued", "downloading"):
+                continue
+            if tr and tr["status"] == "done":
+                already_done.append(it)
+            else:
+                to_queue.append(it)
+
+        force_done = False
+        if not to_queue and already_done:
+            reply = QMessageBox.question(
+                self,
+                "Pliki już pobrane",
+                f"Wszystkie wybrane elementy ({len(already_done)}) zostały już pobrane w tej sesji.\n\nCzy chcesz pobrać je ponownie?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                to_queue = already_done
+                force_done = True
+            else:
+                return
+
+        if not to_queue:
+            self.status_lbl.setText("Wszystkie wybrane elementy są już aktualnie pobierane.")
+            return
+
+        for it in to_queue:
+            self._enqueue_download(it, force_requeue=force_done or True)
+
+        self._process_download_queue()
+        self.status_lbl.setText(f"Zakolejkowano {len(to_queue)} plik(ów) do pobrania do folderu Pobrane/LanDrop.")
 
     def open_link(self, url):
         target = url
@@ -3018,86 +3516,280 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(url)
         self.status_lbl.setText(f"Skopiowano link do schowka: {url}")
 
-    def start_download(self, item):
+    def start_download(self, item, force_requeue=False):
+        self._enqueue_download(item, force_requeue=force_requeue)
+        self._process_download_queue()
+
+    def _enqueue_download(self, item, force_requeue=False):
         f = item["file"]
         fid = f["id"]
         fname = f["name"]
-        fsize = f["size"]
+        fsize = max(0, int(f.get("size", 0) or 0))
         ftype = f.get("type", "file")
-        ip = item["ip"]
-        port = item["port"]
 
-        if fid in self.active_downloads:
-            return
+        existing = self.transfers.get(fid)
+        if existing:
+            if existing["status"] in ("queued", "downloading"):
+                return
+            if not force_requeue and existing["status"] == "done":
+                return
+            # Resetujemy istniejącą kartę transferu przy ponownym pobraniu
+            old_card = existing.get("card")
+            if old_card:
+                self.transfers_box.removeWidget(old_card)
+                old_card.deleteLater()
+            del self.transfers[fid]
 
-        worker = DownloadWorker(fid, fname, fsize, ip, port, item_type=ftype)
-        self.active_downloads[fid] = worker
+        if not self.transfers_panel.isVisible():
+            self.transfers_panel.setVisible(True)
+            if not self._splitter_initialized:
+                total_h = max(360, self.right_splitter.height())
+                top_h = max(170, int(total_h * 0.58))
+                bot_h = max(165, total_h - top_h)
+                self.right_splitter.setSizes([top_h, bot_h])
+                self._splitter_initialized = True
 
         card = QFrame()
-        card.setStyleSheet("background-color: #09090b; border: 1px solid #27272a; border-radius: 8px; padding: 10px;")
+        card.setObjectName("TransferCard")
+        card.setFixedHeight(56)
+        card.setStyleSheet("""
+            #TransferCard {
+                background-color: #0e0e11;
+                border: 1px solid #27272a;
+                border-radius: 8px;
+            }
+        """)
         c_lay = QVBoxLayout(card)
-        c_lay.setContentsMargins(8, 6, 8, 6)
+        c_lay.setContentsMargins(10, 7, 10, 7)
+        c_lay.setSpacing(5)
 
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
         prefix = "📁 " if ftype == "folder" else "📄 "
-        info_lbl = QLabel(f"{prefix}{fname} (z {item['deviceName']})")
-        info_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #ffffff;")
+        info_lbl = ElidedLabel(f"{prefix}{fname}")
+        info_lbl.setToolTip(f"{fname} (z {item['deviceName']})")
+        info_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #ffffff; background: transparent; border: none;")
+
+        state_lbl = QLabel("⏳ W kolejce...")
+        state_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        state_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #a1a1aa; font-family: monospace; background: transparent; border: none;")
+        state_lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+
+        top_row.addWidget(info_lbl, 1)
+        top_row.addWidget(state_lbl)
 
         pbar = QProgressBar()
         pbar.setRange(0, 100)
         pbar.setValue(0)
+        pbar.setTextVisible(False)
+        pbar.setFixedHeight(9)
         pbar.setStyleSheet("""
             QProgressBar {
-                border: 1px solid #27272a;
+                border: none;
                 border-radius: 4px;
-                text-align: center;
-                background-color: #121214;
-                color: white;
-                height: 16px;
-                font-size: 11px;
+                background-color: #18181b;
             }
             QProgressBar::chunk {
                 background-color: #10b981;
-                border-radius: 3px;
+                border-radius: 4px;
             }
         """)
 
-        speed_lbl = QLabel("Pobieranie folderu..." if ftype == "folder" else "Pobieranie...")
-        speed_lbl.setStyleSheet("font-size: 11px; color: #71717a;")
-
-        c_lay.addWidget(info_lbl)
+        c_lay.addLayout(top_row)
         c_lay.addWidget(pbar)
-        c_lay.addWidget(speed_lbl)
         self.transfers_box.addWidget(card)
 
+        self.transfers[fid] = {
+            "item": item,
+            "worker": None,
+            "status": "queued",
+            "done": 0,
+            "total": fsize,
+            "speed": 0.0,
+            "save_path": None,
+            "err": None,
+            "card": card,
+            "info_lbl": info_lbl,
+            "state_lbl": state_lbl,
+            "pbar": pbar,
+        }
+        if not any(q_it["file"]["id"] == fid for q_it in self.download_queue):
+            self.download_queue.append(item)
+
+        self._update_net_action_cell_for_id(fid)
+        self._update_batch_summary()
+
+    def _process_download_queue(self):
+        while len(self.active_downloads) < MAX_CONCURRENT_DOWNLOADS and self.download_queue:
+            item = self.download_queue.pop(0)
+            fid = item["file"]["id"]
+            if fid not in self.transfers or fid in self.active_downloads:
+                continue
+            self._launch_download_worker(item)
+
+    def _launch_download_worker(self, item):
+        f = item["file"]
+        fid = f["id"]
+        fname = f["name"]
+        fsize = max(0, int(f.get("size", 0) or 0))
+        ftype = f.get("type", "file")
+        ip = item["ip"]
+        port = item["port"]
+
+        tr = self.transfers.get(fid)
+        if not tr:
+            return
+
+        worker = DownloadWorker(fid, fname, fsize, ip, port, item_type=ftype)
+        tr["worker"] = worker
+        tr["status"] = "downloading"
+        tr["state_lbl"].setText("Łączenie...")
+        tr["state_lbl"].setStyleSheet("font-size: 11px; font-weight: 700; color: #10b981; font-family: monospace; background: transparent; border: none;")
+        self.active_downloads[fid] = worker
+        self._update_net_action_cell_for_id(fid)
+        self._update_batch_summary()
+
         def on_prog(file_id, done, total, speed_mbps):
-            pct = int((done / total) * 100) if total > 0 else 0
-            pbar.setValue(pct)
-            action_desc = "Pobieranie folderu" if ftype == "folder" else "Pobieranie"
-            speed_lbl.setText(f"{action_desc}: {format_size(done)} / {format_size(total)} | {speed_mbps:.1f} MB/s ({pct}%)")
+            t = self.transfers.get(file_id)
+            if not t:
+                return
+            t["done"] = done
+            if total > 0:
+                t["total"] = total
+            t["speed"] = speed_mbps
+            eff_total = t["total"] if t["total"] > 0 else done
+            pct = int((done / eff_total) * 100) if eff_total > 0 else 0
+            t["pbar"].setValue(min(100, pct))
+            t["state_lbl"].setText(f"{format_size(done)} / {format_size(eff_total)} • {speed_mbps:.1f} MB/s ({pct}%)")
+
+            # Aktualizacja procentu bezpośrednio w tabeli co krok
+            for row, r_item in enumerate(self._remote_row_items):
+                if r_item["file"].get("id") == file_id:
+                    w = self.net_table.cellWidget(row, 4)
+                    if w:
+                        pct_lbl = w.findChild(QLabel, "PctLabel")
+                        if pct_lbl:
+                            pct_lbl.setText(f"⬇ {pct}%")
+                    break
+
+            self._update_batch_summary()
 
         def on_finish(file_id, save_path):
-            pbar.setValue(100)
-            if ftype == "folder":
-                speed_lbl.setText(f"Folder rozpakowany do: {save_path}")
-                self.status_lbl.setText(f"Folder '{fname}' został pobrany i rozpakowany w Downloads/LanDrop!")
-            else:
-                speed_lbl.setText(f"Ukończono: {save_path}")
-                self.status_lbl.setText(f"Pobrano {fname}!")
-            speed_lbl.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700;")
+            t = self.transfers.get(file_id)
+            if t:
+                t["status"] = "done"
+                if t["total"] <= 0 and os.path.isfile(save_path):
+                    try:
+                        t["total"] = os.path.getsize(save_path)
+                    except Exception:
+                        pass
+                t["done"] = max(t["done"], t["total"])
+                t["speed"] = 0.0
+                t["save_path"] = save_path
+                t["pbar"].setValue(100)
+                t["state_lbl"].setText(f"✓ Pobrano ({format_size(t['done'])})")
+                t["state_lbl"].setStyleSheet("font-size: 11px; font-weight: 700; color: #10b981; font-family: monospace; background: transparent; border: none;")
+
             if file_id in self.active_downloads:
                 del self.active_downloads[file_id]
 
+            self._update_net_action_cell_for_id(file_id)
+            self._process_download_queue()
+            self._update_batch_summary()
+
+            if not self.active_downloads and not self.download_queue:
+                done_cnt = sum(1 for x in self.transfers.values() if x["status"] == "done")
+                self.status_lbl.setText(f"✓ Zakończono pobieranie ({done_cnt} elementów) do Pobrane/LanDrop!")
+            else:
+                self.status_lbl.setText(f"✓ Pobrano: {fname}")
+
         def on_fail(file_id, err):
-            speed_lbl.setText(f"Błąd: {err}")
-            speed_lbl.setStyleSheet("font-size: 11px; color: #ef4444;")
+            t = self.transfers.get(file_id)
+            if t:
+                t["status"] = "error"
+                t["speed"] = 0.0
+                t["err"] = err
+                t["state_lbl"].setText(f"✕ Błąd: {err[:40]}")
+                t["state_lbl"].setToolTip(str(err))
+                t["state_lbl"].setStyleSheet("font-size: 11px; font-weight: 700; color: #ef4444; font-family: monospace; background: transparent; border: none;")
+                t["pbar"].setStyleSheet("""
+                    QProgressBar { border: none; border-radius: 4px; background-color: #18181b; }
+                    QProgressBar::chunk { background-color: #ef4444; border-radius: 4px; }
+                """)
+
             if file_id in self.active_downloads:
                 del self.active_downloads[file_id]
+
+            self._update_net_action_cell_for_id(file_id)
+            self._process_download_queue()
+            self._update_batch_summary()
+            self.status_lbl.setText(f"✕ Błąd pobierania {fname}: {err}")
 
         worker.progress.connect(on_prog)
         worker.finished.connect(on_finish)
         worker.failed.connect(on_fail)
         worker.start()
-        self.status_lbl.setText(f"Rozpoczęto pobieranie {fname}...")
+
+    def _update_batch_summary(self):
+        if not self.transfers:
+            self.batch_pbar.setValue(0)
+            self.transfers_title_lbl.setText("⬇ POBIERANIE")
+            self.transfers_stats_lbl.setText("0 / 0")
+            return
+
+        total_cnt = len(self.transfers)
+        done_cnt = sum(1 for t in self.transfers.values() if t["status"] == "done")
+        err_cnt = sum(1 for t in self.transfers.values() if t["status"] == "error")
+        active_cnt = sum(1 for t in self.transfers.values() if t["status"] == "downloading")
+        queued_cnt = sum(1 for t in self.transfers.values() if t["status"] == "queued")
+
+        total_bytes = sum(max(t["total"], t["done"]) for t in self.transfers.values())
+        done_bytes = sum(t["done"] for t in self.transfers.values())
+        cur_speed = sum(t["speed"] for t in self.transfers.values() if t["status"] == "downloading")
+
+        if total_bytes > 0:
+            overall_pct = min(100, int((done_bytes / total_bytes) * 100))
+        else:
+            overall_pct = min(100, int((done_cnt / max(1, total_cnt)) * 100))
+
+        self.batch_pbar.setValue(overall_pct)
+
+        if active_cnt > 0 or queued_cnt > 0:
+            self.transfers_title_lbl.setText(f"⬇ POBIERANIE ({done_cnt}/{total_cnt} ukończono)")
+            self.transfers_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.5px; color: #ffffff; background: transparent; border: none;")
+            speed_str = f" • {cur_speed:.1f} MB/s" if cur_speed > 0 else ""
+            self.transfers_stats_lbl.setText(f"{format_size(done_bytes)} / {format_size(total_bytes)} ({overall_pct}%){speed_str}")
+            self.transfers_stats_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #10b981; font-family: monospace; background: transparent; border: none;")
+        elif err_cnt > 0:
+            self.transfers_title_lbl.setText(f"⚠ UKOŃCZONO ({done_cnt} OK, {err_cnt} błędów)")
+            self.transfers_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.5px; color: #f87171; background: transparent; border: none;")
+            self.transfers_stats_lbl.setText(f"{format_size(done_bytes)}")
+        else:
+            self.transfers_title_lbl.setText(f"✓ POBRANO WSZYSTKIE ({done_cnt} / {total_cnt})")
+            self.transfers_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.5px; color: #10b981; background: transparent; border: none;")
+            self.transfers_stats_lbl.setText(f"{format_size(done_bytes)} (100%)")
+            self.transfers_stats_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #10b981; font-family: monospace; background: transparent; border: none;")
+
+    def clear_completed_transfers(self):
+        to_remove = [
+            fid for fid, t in self.transfers.items()
+            if t["status"] in ("done", "error")
+        ]
+        if not to_remove:
+            return
+
+        for fid in to_remove:
+            t = self.transfers.pop(fid)
+            card = t.get("card")
+            if card:
+                self.transfers_box.removeWidget(card)
+                card.deleteLater()
+            self._update_net_action_cell_for_id(fid)
+
+        self._update_batch_summary()
+        if not self.transfers:
+            self.transfers_panel.setVisible(False)
+            self._splitter_initialized = False
 
     def open_downloads_folder(self):
         dl_dir = get_download_folder()
