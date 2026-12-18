@@ -30,19 +30,22 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import unquote, urlparse, parse_qs
 
 import qrcode
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QEvent
-from PyQt6.QtGui import QIcon, QFont, QColor, QPalette, QDragEnterEvent, QDropEvent, QImage, QPixmap
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QEvent, QFileInfo
+from PyQt6.QtGui import QIcon, QFont, QColor, QPalette, QDragEnterEvent, QDropEvent, QImage, QPixmap, QPainter, QPainterPath, QPen, QBrush
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
     QProgressBar, QFileDialog, QMessageBox, QSplitter, QFrame,
-    QScrollArea, QSizePolicy, QInputDialog, QDialog, QLineEdit, QCheckBox
+    QScrollArea, QSizePolicy, QInputDialog, QDialog, QLineEdit, QCheckBox,
+    QFileIconProvider
 )
+
+import agy_sync
 
 BROADCAST_PORT = 45454
 DEFAULT_HTTP_PORT = 50505
 APP_NAME = "LAN DROP"
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.4.0"
 MAX_CONCURRENT_DOWNLOADS = 3
 FILE_SAVE_LOCK = threading.Lock()
 
@@ -714,6 +717,8 @@ class HttpFileHandler(BaseHTTPRequestHandler):
             data = {
                 "deviceId": self.server.device_id,
                 "deviceName": self.server.device_name,
+                "platform": "windows",
+                "app_version": APP_VERSION,
                 "version": pool.version,
                 "files": pool.get_list()
             }
@@ -727,6 +732,57 @@ class HttpFileHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if req_path == "/api/agy/manifest":
+            qs = parse_qs(parsed.query)
+            inc_scr = qs.get("include_scratch", ["1"])[0] != "0"
+            try:
+                manifest = agy_sync.build_local_manifest(
+                    device_name=self.server.device_name,
+                    app_version=APP_VERSION,
+                    include_scratch=inc_scr
+                )
+                body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as e:
+                err_b = json.dumps({"error": str(e)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_b)))
+                self.end_headers()
+                self.wfile.write(err_b)
+            return
+
+        if req_path == "/api/agy/stream_pack":
+            qs = parse_qs(parsed.query)
+            chats_raw = qs.get("chats", [""])[0]
+            chat_ids = [c.strip() for c in chats_raw.split(",") if c.strip()]
+            inc_cfg = qs.get("configs", ["1"])[0] != "0"
+            inc_scr = qs.get("include_scratch", ["1"])[0] != "0"
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-tar")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                agy_sync.stream_sync_pack_tar(
+                    self.wfile,
+                    chat_ids=chat_ids,
+                    include_configs=inc_cfg,
+                    include_scratch=inc_scr,
+                    device_name=self.server.device_name,
+                )
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            except Exception as e:
+                print(f"[AGY SYNC] Blad strumieniowania paczki: {e}")
             return
 
         if req_path.startswith("/api/stream_folder/"):
@@ -962,6 +1018,28 @@ class HttpFileHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b'{"error":"Brak parametru url"}')
                 return
 
+        if parsed.path == "/api/agy/trigger_pull":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                raw_body = self.rfile.read(content_length).decode("utf-8")
+                offer = json.loads(raw_body) if raw_body else {}
+                # Adres źródłowy gniazda TCP gwarantuje poprawny adres zwrotny nawet przy wielu kartach sieciowych
+                client_ip = self.client_address[0]
+                if client_ip and not client_ip.startswith("127."):
+                    offer["peerIp"] = client_ip
+                if hasattr(self.server, "on_agy_sync_offer") and self.server.on_agy_sync_offer:
+                    self.server.on_agy_sync_offer(offer)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+            except Exception as e:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(str(e).encode("utf-8"))
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -976,6 +1054,7 @@ class LocalServer:
         self.thread = None
         self.on_file_received = None
         self.on_link_received = None
+        self.on_agy_sync_offer = None
 
     def start(self):
         ThreadingHTTPServer.allow_reuse_address = False
@@ -1003,6 +1082,7 @@ class LocalServer:
                 self.server.device_name = self.device_name
                 self.server.on_file_received = self.on_file_received
                 self.server.on_link_received = self.on_link_received
+                self.server.on_agy_sync_offer = self.on_agy_sync_offer
                 self.port = p
                 break
             except OSError:
@@ -1282,11 +1362,13 @@ class LanDiscovery(QThread):
 
                 with self.lock:
                     normalized = self._normalize_peer_files(pid, parsed_files)
+                    dev_name = data.get("deviceName", f"Telefon ({ip})")
+                    plat = data.get("platform") or (self.peers.get(pid, {}).get("platform")) or ("windows" if "(PC)" in dev_name else "http_sync")
                     self.peers[pid] = {
                         "last_seen": time.time(),
                         "ip": ip,
-                        "deviceName": data.get("deviceName", f"Telefon ({ip})"),
-                        "platform": "http_sync",
+                        "deviceName": dev_name,
+                        "platform": plat,
                         "port": port,
                         "version": data.get("version", 1),
                         "app_version": data.get("app_version"),
@@ -1831,11 +1913,669 @@ class CheckboxCell(QWidget):
             super().mousePressEvent(event)
 
 
+def create_agy_sync_icon() -> QIcon:
+    """Tworzy wektorową ikonę przycisku synchronizacji Antigravity (logo AGY + zielone strzałki ⇄)."""
+    dpr = 2.0
+    lw, lh = 38, 20
+    pm = QPixmap(int(lw * dpr), int(lh * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    # 1. Logo Antigravity (z Windows agy_logo.png lub bezpośrednio z Antigravity.exe)
+    logo_pm = QPixmap()
+    logo_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy_logo.png")
+    if os.path.exists(logo_file):
+        logo_pm.load(logo_file)
+    if logo_pm.isNull():
+        exe_p = agy_sync.find_antigravity_exe()
+        if exe_p:
+            try:
+                ico = QFileIconProvider().icon(QFileInfo(str(exe_p)))
+                logo_pm = ico.pixmap(QSize(64, 64))
+            except Exception:
+                pass
+
+    if not logo_pm.isNull():
+        scaled_logo = logo_pm.scaled(
+            int(18 * dpr), int(18 * dpr),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        )
+        painter.drawPixmap(1, 1, 18, 18, scaled_logo)
+    else:
+        # Zapasowy wektorowy glif "A" w kolorze Antigravity
+        pen_a = QPen(QColor("#60a5fa"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen_a)
+        path_a = QPainterPath()
+        path_a.moveTo(3, 17)
+        path_a.quadTo(10, 1, 17, 17)
+        path_a.moveTo(6, 12)
+        path_a.quadTo(10, 9, 14, 12)
+        painter.drawPath(path_a)
+
+    # 2. Dwukierunkowe szmaragdowe strzałki synchronizacji (→ i ←)
+    arrow_pen = QPen(QColor("#10b981"), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(arrow_pen)
+
+    # Górna strzałka w prawo: →
+    painter.drawLine(22, 6, 35, 6)
+    painter.drawLine(32, 3, 35, 6)
+    painter.drawLine(32, 9, 35, 6)
+
+    # Dolna strzałka w lewo: ←
+    painter.drawLine(35, 14, 22, 14)
+    painter.drawLine(25, 11, 22, 14)
+    painter.drawLine(25, 17, 22, 14)
+
+    painter.end()
+    return QIcon(pm)
+
+
+def get_outbound_ip_for(target_ip: str, target_port: int = DEFAULT_HTTP_PORT) -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((target_ip, target_port))
+        ip = s.getsockname()[0]
+        if is_valid_local_ip(ip):
+            return ip
+    except Exception:
+        pass
+    finally:
+        s.close()
+    return get_local_ip()
+
+
+class AgyManifestWorker(QThread):
+    loaded = pyqtSignal(dict, dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, peer_ip: str, peer_port: int, local_device_name: str, include_scratch: bool = True):
+        super().__init__()
+        self.peer_ip = peer_ip
+        self.peer_port = peer_port
+        self.local_device_name = local_device_name
+        self.include_scratch = include_scratch
+
+    def run(self):
+        try:
+            scr = "1" if self.include_scratch else "0"
+            url = f"http://{self.peer_ip}:{self.peer_port}/api/agy/manifest?include_scratch={scr}&t={int(time.time()*1000)}"
+            req = urllib.request.Request(url)
+            req.add_header("Cache-Control", "no-cache")
+            req.add_header("Connection", "close")
+            with urllib.request.urlopen(req, timeout=12.0) as resp:
+                remote_manifest = json.loads(resp.read().decode("utf-8"))
+
+            local_manifest = agy_sync.build_local_manifest(
+                device_name=self.local_device_name,
+                app_version=APP_VERSION,
+                include_scratch=self.include_scratch,
+            )
+            self.loaded.emit(local_manifest, remote_manifest)
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                self.failed.emit("Drugi komputer ma starszą wersję LAN Drop bez obsługi Synchro Antigravity. Kliknij '🚀 Aktualizuj' w LAN Dropie i zaktualizuj drugi komputer.")
+            else:
+                self.failed.emit(f"Błąd HTTP {he.code}: {he.reason}")
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class AgySyncWorker(QThread):
+    progress = pyqtSignal(int, float, str)  # bytes_done, speed_mbps, status_text
+    finished = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        mode: str,
+        peer_ip: str,
+        peer_port: int,
+        local_device_name: str,
+        local_port: int,
+        pull_chats: list,
+        need_pull_configs: bool,
+        include_scratch: bool,
+        two_way: bool,
+        remote_manifest: dict = None,
+    ):
+        super().__init__()
+        self.mode = mode  # "initiator" | "pull_offer"
+        self.peer_ip = peer_ip
+        self.peer_port = peer_port
+        self.local_device_name = local_device_name
+        self.local_port = local_port
+        self.pull_chats = list(pull_chats or [])
+        self.need_pull_configs = need_pull_configs
+        self.include_scratch = include_scratch
+        self.two_way = two_way
+        self.remote_manifest = remote_manifest or {}
+
+    def run(self):
+        try:
+            apply_res = None
+            need_pull = bool(self.pull_chats) or bool(self.need_pull_configs)
+
+            def on_bytes(b_done, speed):
+                self.progress.emit(int(b_done), float(speed), f"Pobieranie danych Antigravity: {format_size(b_done)} ({speed:.1f} MB/s)...")
+
+            def on_stat(msg):
+                self.progress.emit(-1, 0.0, msg)
+
+            if need_pull:
+                apply_res = agy_sync.download_and_apply_sync_pack(
+                    peer_ip=self.peer_ip,
+                    peer_port=self.peer_port,
+                    chat_ids=self.pull_chats,
+                    include_configs=self.need_pull_configs,
+                    include_scratch=self.include_scratch,
+                    auto_restart_agy=True,
+                    progress_cb=on_bytes,
+                    status_cb=on_stat,
+                )
+
+            pushed_info = None
+            if self.mode == "initiator" and self.two_way:
+                on_stat("Sprawdzanie zmian do wysłania na drugi komputer...")
+                fresh_local = agy_sync.build_local_manifest(
+                    device_name=self.local_device_name,
+                    app_version=APP_VERSION,
+                    include_scratch=self.include_scratch,
+                )
+                # Odwrócony plan: co zdalny PC potrzebuje od nas po naszym scaleniu
+                push_plan = agy_sync.compute_sync_plan(self.remote_manifest, fresh_local)
+                if push_plan["need_pull_anything"]:
+                    chats_to_send = push_plan["pull_chats"]
+                    l_chats = fresh_local.get("pinnedChats", {})
+                    titles = [l_chats.get(cid, {}).get("title", cid[:8]) for cid in chats_to_send]
+                    offer = {
+                        "peerIp": get_outbound_ip_for(self.peer_ip, self.peer_port),
+                        "peerPort": self.local_port,
+                        "peerName": self.local_device_name,
+                        "chats": chats_to_send,
+                        "chat_titles": titles,
+                        "include_configs": push_plan["need_pull_configs"],
+                        "include_scratch": self.include_scratch,
+                        "bytes": push_plan["pull_bytes"],
+                    }
+                    payload = json.dumps(offer, ensure_ascii=False).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"http://{self.peer_ip}:{self.peer_port}/api/agy/trigger_pull",
+                        data=payload,
+                        method="POST",
+                    )
+                    req.add_header("Content-Type", "application/json; charset=utf-8")
+                    req.add_header("Connection", "close")
+                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                        resp.read()
+                    pushed_info = {
+                        "chats_count": len(chats_to_send),
+                        "include_configs": push_plan["need_pull_configs"],
+                        "bytes": push_plan["pull_bytes"],
+                    }
+
+            self.finished.emit({
+                "apply_res": apply_res,
+                "pushed_info": pushed_info,
+            })
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class AgySyncDialog(QDialog):
+    """Okno podsumowania i uruchomienia dwukierunkowej synchronizacji Antigravity."""
+    def __init__(self, peer_info: dict, local_manifest: dict, remote_manifest: dict, local_port: int, local_device_name: str, parent=None):
+        super().__init__(parent)
+        self.peer_info = peer_info
+        self.local_manifest = local_manifest
+        self.remote_manifest = remote_manifest
+        self.local_port = local_port
+        self.local_device_name = local_device_name
+        self.plan = agy_sync.compute_sync_plan(local_manifest, remote_manifest)
+        self.worker = None
+        self.manifest_worker = None
+
+        self.setWindowTitle("Synchronizacja Antigravity (Skille + Przypięte czaty)")
+        self.setMinimumSize(560, 500)
+        self.resize(580, 530)
+        self.setStyleSheet("QDialog { background-color: #000000; color: #ffffff; }")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        # Nagłówek z ikoną AGY
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(create_agy_sync_icon().pixmap(QSize(38, 20)))
+        icon_lbl.setStyleSheet("background: transparent; border: none;")
+        head.addWidget(icon_lbl)
+
+        title_lbl = QLabel("SYNCHRONIZACJA ANTIGRAVITY")
+        title_lbl.setStyleSheet("font-size: 15px; font-weight: 900; color: #ffffff; letter-spacing: 0.4px; background: transparent; border: none;")
+        head.addWidget(title_lbl)
+        head.addStretch()
+
+        peer_pill = QLabel(f"💻 {peer_info.get('deviceName', 'Drugi PC')} ({peer_info.get('ip')})")
+        peer_pill.setStyleSheet("background-color: #18181b; color: #10b981; border: 1px solid #27272a; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700;")
+        head.addWidget(peer_pill)
+        lay.addLayout(head)
+
+        # Karta 1: Do pobrania na ten PC
+        self.pull_card = QFrame()
+        self.pull_card.setObjectName("SyncSubCard")
+        self.pull_card.setStyleSheet("#SyncSubCard { background-color: #09090b; border: 1px solid #27272a; border-radius: 10px; }")
+        pc_lay = QVBoxLayout(self.pull_card)
+        pc_lay.setContentsMargins(14, 10, 14, 10)
+        pc_lay.setSpacing(4)
+        self.pull_head_lbl = QLabel("📥 NA TEN KOMPUTER")
+        self.pull_head_lbl.setStyleSheet("font-size: 11px; font-weight: 800; color: #10b981; background: transparent; border: none;")
+        self.pull_desc_lbl = QLabel("")
+        self.pull_desc_lbl.setWordWrap(True)
+        self.pull_desc_lbl.setStyleSheet("font-size: 12px; color: #e4e4e7; background: transparent; border: none;")
+        pc_lay.addWidget(self.pull_head_lbl)
+        pc_lay.addWidget(self.pull_desc_lbl)
+        lay.addWidget(self.pull_card)
+
+        # Karta 2: Do wysłania na drugi PC
+        self.push_card = QFrame()
+        self.push_card.setObjectName("SyncSubCard")
+        self.push_card.setStyleSheet("#SyncSubCard { background-color: #09090b; border: 1px solid #27272a; border-radius: 10px; }")
+        ps_lay = QVBoxLayout(self.push_card)
+        ps_lay.setContentsMargins(14, 10, 14, 10)
+        ps_lay.setSpacing(4)
+        self.push_head_lbl = QLabel("📤 NA DRUGI KOMPUTER")
+        self.push_head_lbl.setStyleSheet("font-size: 11px; font-weight: 800; color: #60a5fa; background: transparent; border: none;")
+        self.push_desc_lbl = QLabel("")
+        self.push_desc_lbl.setWordWrap(True)
+        self.push_desc_lbl.setStyleSheet("font-size: 12px; color: #e4e4e7; background: transparent; border: none;")
+        ps_lay.addWidget(self.push_head_lbl)
+        ps_lay.addWidget(self.push_desc_lbl)
+        lay.addWidget(self.push_card)
+
+        # Opcje synchronizacji
+        opts_card = QFrame()
+        opts_card.setObjectName("SyncSubCard")
+        opts_card.setStyleSheet("#SyncSubCard { background-color: #09090b; border: 1px solid #27272a; border-radius: 10px; }")
+        oc_lay = QVBoxLayout(opts_card)
+        oc_lay.setContentsMargins(14, 10, 14, 10)
+        oc_lay.setSpacing(6)
+
+        cb_style = """
+            QCheckBox { color: #e4e4e7; font-size: 12px; font-weight: 600; background: transparent; border: none; spacing: 8px; }
+            QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #3f3f46; border-radius: 4px; background: #18181b; }
+            QCheckBox::indicator:checked { background-color: #10b981; border-color: #10b981; }
+        """
+        self.scratch_cb = QCheckBox("Dołącz pełne pliki robocze przypiętych czatów (scratch i logi)")
+        self.scratch_cb.setChecked(True)
+        self.scratch_cb.setStyleSheet(cb_style)
+        self.scratch_cb.toggled.connect(self._on_scratch_toggled)
+
+        self.two_way_cb = QCheckBox("Synchronizuj w dwie strony (wyślij też zmiany z tego PC na drugi)")
+        self.two_way_cb.setChecked(True)
+        self.two_way_cb.setStyleSheet(cb_style)
+        self.two_way_cb.toggled.connect(self._refresh_summary)
+
+        oc_lay.addWidget(self.scratch_cb)
+        oc_lay.addWidget(self.two_way_cb)
+        lay.addWidget(opts_card)
+
+        # Info o zamknięciu/restartcie Antigravity i kopii zapasowej
+        self.warn_lbl = QLabel("")
+        self.warn_lbl.setWordWrap(True)
+        self.warn_lbl.setStyleSheet("font-size: 11px; color: #a1a1aa; background: transparent; border: none;")
+        lay.addWidget(self.warn_lbl)
+
+        # Pasek postępu
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.setTextVisible(False)
+        self.pbar.setFixedHeight(8)
+        self.pbar.setVisible(False)
+        self.pbar.setStyleSheet("""
+            QProgressBar { border: none; border-radius: 4px; background-color: #18181b; }
+            QProgressBar::chunk { background-color: #10b981; border-radius: 4px; }
+        """)
+        lay.addWidget(self.pbar)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("font-size: 12px; color: #10b981; font-weight: 600; background: transparent; border: none;")
+        lay.addWidget(self.status_lbl)
+
+        lay.addStretch()
+
+        # Przyciski
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.cancel_btn = QPushButton("Zamknij")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setStyleSheet("""
+            QPushButton { background-color: #18181b; color: #ffffff; border: 1px solid #27272a; padding: 8px 16px; border-radius: 8px; font-weight: 600; font-size: 12px; }
+            QPushButton:hover { background-color: #27272a; }
+        """)
+        self.cancel_btn.clicked.connect(self.reject)
+
+        self.sync_btn = QPushButton("⚡ Synchronizuj teraz")
+        self.sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sync_btn.setStyleSheet("""
+            QPushButton { background-color: #10b981; color: #000000; border: none; padding: 8px 20px; border-radius: 8px; font-weight: 800; font-size: 12px; }
+            QPushButton:hover { background-color: #34d399; }
+            QPushButton:disabled { background-color: #18181b; color: #52525b; }
+        """)
+        self.sync_btn.clicked.connect(self._start_sync)
+
+        btns.addStretch()
+        btns.addWidget(self.cancel_btn)
+        btns.addWidget(self.sync_btn)
+        lay.addLayout(btns)
+
+        self._refresh_summary()
+
+    def _format_chat_list(self, chats_dict, cids):
+        if not cids:
+            return "Brak nowych przypiętych czatów do przesłania."
+        names = []
+        for cid in cids[:6]:
+            t = chats_dict.get(cid, {}).get("title", cid[:8])
+            names.append(f"• {t}")
+        if len(cids) > 6:
+            names.append(f"• ...i jeszcze {len(cids) - 6}")
+        return "\n".join(names)
+
+    def _refresh_summary(self):
+        self.plan = agy_sync.compute_sync_plan(self.local_manifest, self.remote_manifest)
+        p = self.plan
+
+        pull_cids = p["pull_chats"]
+        pull_txt = self._format_chat_list(self.remote_manifest.get("pinnedChats", {}), pull_cids)
+        if p["need_pull_configs"]:
+            pull_txt += ("\n+ " if pull_cids else "") + "Reguły (GEMINI.md), skille/pluginy, MCP i kolejność przypięć"
+        self.pull_head_lbl.setText(f"📥 NA TEN KOMPUTER ({len(pull_cids)} czatów • ~{format_size(p['pull_bytes'])})")
+        self.pull_desc_lbl.setText(pull_txt if p["need_pull_anything"] else "Wszystko już aktualne.")
+
+        push_cids = p["push_chats"]
+        if not self.two_way_cb.isChecked():
+            self.push_head_lbl.setText("📤 NA DRUGI KOMPUTER (wyłączono tryb dwustronny)")
+            self.push_desc_lbl.setText("Zmiany z tego komputera nie zostaną wysłane.")
+        else:
+            push_txt = self._format_chat_list(self.local_manifest.get("pinnedChats", {}), push_cids)
+            if p["need_push_configs"]:
+                push_txt += ("\n+ " if push_cids else "") + "Reguły (GEMINI.md), skille/pluginy, MCP i kolejność przypięć"
+            self.push_head_lbl.setText(f"📤 NA DRUGI KOMPUTER ({len(push_cids)} czatów • ~{format_size(p['push_bytes'])})")
+            self.push_desc_lbl.setText(push_txt if p["need_push_anything"] else "Wszystko już aktualne.")
+
+        has_work = p["need_pull_anything"] or (self.two_way_cb.isChecked() and p["need_push_anything"])
+        self.sync_btn.setEnabled(has_work)
+        if not has_work:
+            self.status_lbl.setText("✓ Oba komputery są już w 100% zsynchronizowane!")
+        else:
+            self.status_lbl.setText("")
+
+        if p["need_pull_anything"] and agy_sync.is_antigravity_running():
+            self.warn_lbl.setText("⚠ Antigravity jest teraz uruchomione — na czas bezpiecznego scalenia bazy zostanie na chwilę zamknięte i automatycznie uruchomione ponownie (z backupem w ~/.gemini/).")
+        else:
+            self.warn_lbl.setText("ℹ Nic nie jest usuwane: przypięte czaty, skille i reguły zostaną połączone bezpiecznie z automatycznym backupem.")
+
+    def _on_scratch_toggled(self, checked):
+        self.sync_btn.setEnabled(False)
+        self.status_lbl.setText("Przeliczanie rozmiaru...")
+        mw = AgyManifestWorker(
+            self.peer_info["ip"],
+            self.peer_info.get("port", DEFAULT_HTTP_PORT),
+            self.local_device_name,
+            include_scratch=checked,
+        )
+
+        def on_loaded(l_man, r_man):
+            self.local_manifest = l_man
+            self.remote_manifest = r_man
+            self._refresh_summary()
+
+        def on_err(err):
+            self.status_lbl.setText(f"Błąd odświeżania manifestu: {err}")
+            self._refresh_summary()
+
+        mw.loaded.connect(on_loaded)
+        mw.failed.connect(on_err)
+        self.manifest_worker = mw
+        mw.start()
+
+    def _start_sync(self):
+        self.sync_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
+        self.scratch_cb.setEnabled(False)
+        self.two_way_cb.setEnabled(False)
+        self.pbar.setVisible(True)
+        self.pbar.setValue(0)
+
+        p = self.plan
+        expected_bytes = max(1, p["pull_bytes"])
+
+        worker = AgySyncWorker(
+            mode="initiator",
+            peer_ip=self.peer_info["ip"],
+            peer_port=self.peer_info.get("port", DEFAULT_HTTP_PORT),
+            local_device_name=self.local_device_name,
+            local_port=self.local_port,
+            pull_chats=p["pull_chats"],
+            need_pull_configs=p["need_pull_configs"],
+            include_scratch=self.scratch_cb.isChecked(),
+            two_way=self.two_way_cb.isChecked(),
+            remote_manifest=self.remote_manifest,
+        )
+
+        def on_prog(b_done, spd, msg):
+            if b_done >= 0:
+                pct = min(95, int((b_done / expected_bytes) * 90))
+                self.pbar.setValue(pct)
+            self.status_lbl.setText(msg)
+
+        def on_done(res):
+            self.pbar.setValue(100)
+            self.cancel_btn.setEnabled(True)
+            self.cancel_btn.setText("Gotowe")
+
+            parts = []
+            ar = res.get("apply_res")
+            if ar:
+                parts.append(f"Pobrano i scalono {ar['chats_imported']} czat(ów)")
+                if ar.get("config_changes"):
+                    parts.append("Konfiguracja: " + ", ".join(ar["config_changes"]))
+                if ar.get("restarted_agy"):
+                    parts.append("Antigravity uruchomione ponownie")
+            pi = res.get("pushed_info")
+            if pi:
+                parts.append(f"Wysłano powiadomienie na {self.peer_info.get('deviceName', 'drugi PC')} ({pi['chats_count']} czatów do odbioru)")
+
+            summary = " ✓\n".join(parts) if parts else "Synchronizacja zakończona pomyślnie!"
+            self.status_lbl.setText(f"✓ {summary}")
+
+        def on_fail(err):
+            self.cancel_btn.setEnabled(True)
+            self.sync_btn.setEnabled(True)
+            self.scratch_cb.setEnabled(True)
+            self.two_way_cb.setEnabled(True)
+            self.status_lbl.setStyleSheet("font-size: 12px; color: #ef4444; font-weight: 600; background: transparent; border: none;")
+            self.status_lbl.setText(f"✕ Błąd synchronizacji: {err}")
+
+        worker.progress.connect(on_prog)
+        worker.finished.connect(on_done)
+        worker.failed.connect(on_fail)
+        self.worker = worker
+        worker.start()
+
+
+class AgyReceiveDialog(QDialog):
+    """Okno odbioru przychodzącej synchronizacji Antigravity na drugim komputerze."""
+    def __init__(self, offer: dict, local_port: int, local_device_name: str, parent=None):
+        super().__init__(parent)
+        self.offer = offer
+        self.local_port = local_port
+        self.local_device_name = local_device_name
+        self.worker = None
+
+        self.setWindowTitle("Przychodząca synchronizacja Antigravity")
+        self.setMinimumSize(480, 360)
+        self.setStyleSheet("QDialog { background-color: #000000; color: #ffffff; }")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(create_agy_sync_icon().pixmap(QSize(38, 20)))
+        icon_lbl.setStyleSheet("background: transparent; border: none;")
+        head.addWidget(icon_lbl)
+        title_lbl = QLabel("ODEBRAĆ SYNCHRONIZACJĘ ANTIGRAVITY?")
+        title_lbl.setStyleSheet("font-size: 14px; font-weight: 900; color: #ffffff; background: transparent; border: none;")
+        head.addWidget(title_lbl)
+        head.addStretch()
+        lay.addLayout(head)
+
+        peer_name = offer.get("peerName", offer.get("peerIp", "Drugi komputer"))
+        peer_ip = offer.get("peerIp")
+        chats = offer.get("chats", [])
+        titles = offer.get("chat_titles", [])
+        inc_cfg = offer.get("include_configs", True)
+        bytes_est = int(offer.get("bytes", 0))
+
+        box = QFrame()
+        box.setObjectName("SyncSubCard")
+        box.setStyleSheet("#SyncSubCard { background-color: #09090b; border: 1px solid #27272a; border-radius: 10px; }")
+        b_lay = QVBoxLayout(box)
+        b_lay.setContentsMargins(14, 12, 14, 12)
+        b_lay.setSpacing(6)
+
+        from_lbl = QLabel(f"Od: <b style='color:#10b981;'>{peer_name}</b> ({peer_ip})")
+        from_lbl.setStyleSheet("font-size: 12px; color: #e4e4e7; background: transparent; border: none;")
+        b_lay.addWidget(from_lbl)
+
+        lines = []
+        if chats:
+            lines.append(f"Przypięte czaty do pobrania ({len(chats)} • ~{format_size(bytes_est)}):")
+            for t in titles[:6]:
+                lines.append(f"  • {t}")
+            if len(titles) > 6:
+                lines.append(f"  • ...i jeszcze {len(titles) - 6}")
+        if inc_cfg:
+            lines.append("+ Reguły (GEMINI.md), skille/pluginy, MCP i kolejność przypięć")
+
+        desc_lbl = QLabel("\n".join(lines) if lines else "Aktualizacja konfiguracji Antigravity.")
+        desc_lbl.setWordWrap(True)
+        desc_lbl.setStyleSheet("font-size: 12px; color: #a1a1aa; background: transparent; border: none;")
+        b_lay.addWidget(desc_lbl)
+        lay.addWidget(box)
+
+        warn_lbl = QLabel("ℹ Wszystkie istniejące czaty i reguły zostaną zachowane i połączone. Przed zmianą powstanie automatyczny backup w ~/.gemini/.")
+        warn_lbl.setWordWrap(True)
+        warn_lbl.setStyleSheet("font-size: 11px; color: #71717a; background: transparent; border: none;")
+        lay.addWidget(warn_lbl)
+
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.setTextVisible(False)
+        self.pbar.setFixedHeight(8)
+        self.pbar.setVisible(False)
+        self.pbar.setStyleSheet("""
+            QProgressBar { border: none; border-radius: 4px; background-color: #18181b; }
+            QProgressBar::chunk { background-color: #10b981; border-radius: 4px; }
+        """)
+        lay.addWidget(self.pbar)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("font-size: 12px; color: #10b981; font-weight: 600; background: transparent; border: none;")
+        lay.addWidget(self.status_lbl)
+        lay.addStretch()
+
+        btns = QHBoxLayout()
+        self.later_btn = QPushButton("Później")
+        self.later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.later_btn.setStyleSheet("""
+            QPushButton { background-color: #18181b; color: #ffffff; border: 1px solid #27272a; padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 12px; }
+            QPushButton:hover { background-color: #27272a; }
+        """)
+        self.later_btn.clicked.connect(self.reject)
+
+        self.accept_btn = QPushButton("⚡ Odbierz i scal teraz")
+        self.accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.accept_btn.setStyleSheet("""
+            QPushButton { background-color: #10b981; color: #000000; border: none; padding: 8px 18px; border-radius: 8px; font-weight: 800; font-size: 12px; }
+            QPushButton:hover { background-color: #34d399; }
+        """)
+        self.accept_btn.clicked.connect(self._apply_offer)
+
+        btns.addStretch()
+        btns.addWidget(self.later_btn)
+        btns.addWidget(self.accept_btn)
+        lay.addLayout(btns)
+
+    def _apply_offer(self):
+        self.accept_btn.setEnabled(False)
+        self.later_btn.setEnabled(False)
+        self.pbar.setVisible(True)
+        self.pbar.setValue(0)
+
+        expected = max(1, int(self.offer.get("bytes", 0)))
+        worker = AgySyncWorker(
+            mode="pull_offer",
+            peer_ip=self.offer["peerIp"],
+            peer_port=int(self.offer.get("peerPort", DEFAULT_HTTP_PORT)),
+            local_device_name=self.local_device_name,
+            local_port=self.local_port,
+            pull_chats=self.offer.get("chats", []),
+            need_pull_configs=bool(self.offer.get("include_configs", True)),
+            include_scratch=bool(self.offer.get("include_scratch", True)),
+            two_way=False,
+        )
+
+        def on_prog(b_done, spd, msg):
+            if b_done >= 0:
+                self.pbar.setValue(min(95, int((b_done / expected) * 90)))
+            self.status_lbl.setText(msg)
+
+        def on_done(res):
+            self.pbar.setValue(100)
+            self.later_btn.setEnabled(True)
+            self.later_btn.setText("Gotowe")
+            ar = res.get("apply_res") or {}
+            msg = f"✓ Gotowe! Pobrano i scalono {ar.get('chats_imported', 0)} czat(ów)."
+            if ar.get("config_changes"):
+                msg += "\nZaktualizowano: " + ", ".join(ar["config_changes"])
+            if ar.get("restarted_agy"):
+                msg += "\nAntigravity zostało uruchomione ponownie."
+            self.status_lbl.setText(msg)
+
+        def on_fail(err):
+            self.accept_btn.setEnabled(True)
+            self.later_btn.setEnabled(True)
+            self.status_lbl.setStyleSheet("font-size: 12px; color: #ef4444; font-weight: 600; background: transparent; border: none;")
+            self.status_lbl.setText(f"✕ Błąd: {err}")
+
+        worker.progress.connect(on_prog)
+        worker.finished.connect(on_done)
+        worker.failed.connect(on_fail)
+        self.worker = worker
+        worker.start()
+
+
 # =====================================================================
 # GŁÓWNE OKNO APLIKACJI (PURE BLACK STEALTH DESIGN)
 # =====================================================================
 
 class MainWindow(QMainWindow):
+    agy_sync_offer_received = pyqtSignal(dict)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
@@ -1866,6 +2606,8 @@ class MainWindow(QMainWindow):
         self.server = LocalServer(self.pool, self.device_id, self.device_name)
         self.server.on_file_received = self.on_web_file_received
         self.server.on_link_received = self.on_web_link_received
+        self.server.on_agy_sync_offer = lambda offer: self.agy_sync_offer_received.emit(offer)
+        self.agy_sync_offer_received.connect(self._handle_agy_sync_offer)
         self.server.start()
 
         self.discovery = LanDiscovery(self.device_id, self.device_name, self.server.port, self.pool)
@@ -1895,20 +2637,20 @@ class MainWindow(QMainWindow):
             }
         """)
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(14, 10, 14, 10)
-        h_layout.setSpacing(8)
+        h_layout.setContentsMargins(10, 9, 10, 9)
+        h_layout.setSpacing(6)
 
         # Logo i status
         title_box = QHBoxLayout()
-        title_box.setSpacing(6)
+        title_box.setSpacing(5)
         dot = QLabel("●")
-        dot.setStyleSheet("color: #10b981; font-size: 14px; background: transparent; border: none;")
+        dot.setStyleSheet("color: #10b981; font-size: 13px; background: transparent; border: none;")
         app_title = QLabel("LAN DROP")
-        app_title.setStyleSheet("font-size: 16px; font-weight: 900; letter-spacing: -0.5px; color: #ffffff; background: transparent; border: none;")
+        app_title.setStyleSheet("font-size: 15px; font-weight: 900; letter-spacing: -0.5px; color: #ffffff; background: transparent; border: none;")
         app_title.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
 
         self.ver_badge = QLabel(f"v{APP_VERSION}")
-        self.ver_badge.setStyleSheet("background-color: #18181b; color: #10b981; border: 1px solid #27272a; padding: 4px 7px; border-radius: 6px; font-size: 11px; font-weight: 800; font-family: monospace;")
+        self.ver_badge.setStyleSheet("background-color: #18181b; color: #10b981; border: 1px solid #27272a; padding: 4px 6px; border-radius: 6px; font-size: 11px; font-weight: 800; font-family: monospace;")
         self.ver_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
 
         title_box.addWidget(dot)
@@ -1924,7 +2666,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #10b981;
                 border: 1px solid #27272a;
-                padding: 4px 8px;
+                padding: 4px 6px;
                 border-radius: 6px;
                 font-family: monospace;
                 font-size: 11px;
@@ -1937,7 +2679,7 @@ class MainWindow(QMainWindow):
 
         self.peers_badge = QLabel("Urządzenia: 0")
         self.peers_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self.peers_badge.setStyleSheet("background-color: #18181b; color: #a1a1aa; border: 1px solid #27272a; padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;")
+        self.peers_badge.setStyleSheet("background-color: #18181b; color: #a1a1aa; border: 1px solid #27272a; padding: 4px 6px; border-radius: 6px; font-size: 11px; font-weight: 600;")
         title_box.addWidget(self.peers_badge)
 
         # Przycisk ręcznego łączenia z IP (gdy router blokuje UDP broadcast)
@@ -1950,7 +2692,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 4px 9px;
+                padding: 4px 7px;
                 border-radius: 6px;
                 font-size: 11px;
                 font-weight: 700;
@@ -1965,7 +2707,27 @@ class MainWindow(QMainWindow):
 
         # Przyciski akcji (kompaktowe i czytelne bez ucinania tekstu)
         actions = QHBoxLayout()
-        actions.setSpacing(6)
+        actions.setSpacing(5)
+
+        # Przycisk synchronizacji Antigravity (oficjalne logo AGY + strzałki ⇄)
+        self.agy_sync_btn = QPushButton()
+        self.agy_sync_btn.setIcon(create_agy_sync_icon())
+        self.agy_sync_btn.setIconSize(QSize(38, 20))
+        self.agy_sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.agy_sync_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.agy_sync_btn.setToolTip("Synchronizuj Antigravity między komputerami (skille, reguły i przypięte czaty)")
+        self.agy_sync_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #18181b;
+                color: #ffffff;
+                border: 1px solid #3f3f46;
+                padding: 4px 6px;
+                border-radius: 8px;
+            }
+            QPushButton:hover { background-color: #064e3b; border-color: #10b981; }
+        """)
+        self.agy_sync_btn.clicked.connect(self.open_agy_sync_dialog)
+        actions.addWidget(self.agy_sync_btn)
 
         self.web_btn = QPushButton("📱 Kod QR")
         self.web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1976,7 +2738,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 6px 10px;
+                padding: 5px 8px;
                 border-radius: 8px;
                 font-weight: 700;
                 font-size: 12px;
@@ -2003,7 +2765,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #3f3f46;
-                padding: 6px 10px;
+                padding: 5px 8px;
                 border-radius: 8px;
                 font-weight: 700;
                 font-size: 12px;
@@ -2022,7 +2784,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #27272a;
-                padding: 6px 10px;
+                padding: 5px 8px;
                 border-radius: 8px;
                 font-weight: 600;
                 font-size: 12px;
@@ -2041,7 +2803,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #71717a;
                 border: 1px solid #27272a;
-                padding: 6px 10px;
+                padding: 5px 9px;
                 border-radius: 8px;
                 font-weight: 700;
                 font-size: 12px;
@@ -2491,7 +3253,7 @@ class MainWindow(QMainWindow):
                 background-color: #18181b;
                 color: #ffffff;
                 border: 1px solid #27272a;
-                padding: 6px 10px;
+                padding: 5px 8px;
                 border-radius: 8px;
                 font-weight: 600;
                 font-size: 12px;
@@ -2506,7 +3268,7 @@ class MainWindow(QMainWindow):
                 background-color: #ef4444;
                 color: #ffffff;
                 border: none;
-                padding: 6px 10px;
+                padding: 5px 8px;
                 border-radius: 8px;
                 font-weight: 700;
                 font-size: 12px;
@@ -2688,11 +3450,13 @@ class MainWindow(QMainWindow):
 
                     with self.discovery.lock:
                         normalized = self.discovery._normalize_peer_files(pid, parsed_files)
+                        dev_name = data.get("deviceName", f"Komputer ({ip})")
+                        plat = data.get("platform") or ("windows" if "(PC)" in dev_name else "manual_ip")
                         self.discovery.peers[pid] = {
                             "last_seen": time.time(),
                             "ip": ip,
-                            "deviceName": data.get("deviceName", f"Komputer ({ip})"),
-                            "platform": "manual_ip",
+                            "deviceName": dev_name,
+                            "platform": plat,
                             "port": port,
                             "version": data.get("version", 1),
                             "app_version": data.get("app_version"),
@@ -3800,6 +4564,101 @@ class MainWindow(QMainWindow):
                 subprocess.Popen(["xdg-open", str(dl_dir)])
         except Exception:
             QMessageBox.information(self, "Pobrane", f"Folder pobranych:\n{dl_dir}")
+
+    # =================================================================
+    # DWUKIERUNKOWA SYNCHRONIZACJA ANTIGRAVITY
+    # =================================================================
+
+    def open_agy_sync_dialog(self):
+        peers = dict(self.discovery.peers)
+        pc_peers = [
+            {
+                "deviceId": pid,
+                "deviceName": p.get("deviceName", f"Komputer ({p.get('ip')})"),
+                "ip": p.get("ip"),
+                "port": p.get("port", DEFAULT_HTTP_PORT),
+                "platform": p.get("platform", ""),
+            }
+            for pid, p in peers.items()
+            if p.get("platform") == "windows" or "(PC)" in p.get("deviceName", "")
+        ]
+
+        if not pc_peers:
+            # Jeśli nie wykryto automatycznie żadnego PC, pozwól połączyć po IP
+            reply = QMessageBox.question(
+                self,
+                "Brak wykrytego drugiego komputera",
+                "Nie wykryto w sieci drugiego komputera z uruchomionym programem LAN Drop.\n\n"
+                "Upewnij się, że na drugim PC otwarty jest LAN Drop, albo połącz się ręcznie wpisując jego adres IP.\n\n"
+                "Czy chcesz teraz wpisać adres IP drugiego komputera?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.prompt_connect_ip()
+            return
+
+        if len(pc_peers) == 1:
+            target_peer = pc_peers[0]
+        else:
+            choices = [f"{p['deviceName']} ({p['ip']}:{p['port']})" for p in pc_peers]
+            sel, ok = QInputDialog.getItem(
+                self,
+                "Wybierz komputer",
+                "Z którym komputerem zsynchronizować Antigravity?",
+                choices,
+                0,
+                False
+            )
+            if not ok:
+                return
+            target_peer = pc_peers[choices.index(sel)]
+
+        self.agy_sync_btn.setEnabled(False)
+        self.status_lbl.setText(f"Pobieranie spisu Antigravity z {target_peer['deviceName']}...")
+
+        mw = AgyManifestWorker(
+            peer_ip=target_peer["ip"],
+            peer_port=target_peer["port"],
+            local_device_name=self.device_name,
+            include_scratch=True,
+        )
+
+        def on_loaded(local_man, remote_man):
+            self.agy_sync_btn.setEnabled(True)
+            self.status_lbl.setText("Gotowy.")
+            dlg = AgySyncDialog(
+                peer_info=target_peer,
+                local_manifest=local_man,
+                remote_manifest=remote_man,
+                local_port=self.server.port,
+                local_device_name=self.device_name,
+                parent=self,
+            )
+            dlg.exec()
+
+        def on_err(err):
+            self.agy_sync_btn.setEnabled(True)
+            self.status_lbl.setText(f"Błąd połączenia z {target_peer['deviceName']}: {err}")
+            QMessageBox.warning(
+                self,
+                "Błąd synchronizacji Antigravity",
+                f"Nie udało się pobrać spisu Antigravity z {target_peer['deviceName']}:\n\n{err}"
+            )
+
+        mw.loaded.connect(on_loaded)
+        mw.failed.connect(on_err)
+        self._agy_manifest_worker = mw
+        mw.start()
+
+    def _handle_agy_sync_offer(self, offer):
+        dlg = AgyReceiveDialog(
+            offer=offer,
+            local_port=self.server.port,
+            local_device_name=self.device_name,
+            parent=self,
+        )
+        dlg.exec()
 
     # =================================================================
     # OBSŁUGA PRZECIĄGNIJ I UPUŚĆ W CAŁYM OKNIE (DRAG & DROP)
