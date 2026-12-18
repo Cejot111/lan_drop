@@ -77,23 +77,35 @@ def find_antigravity_exe():
     return None
 
 
+def _get_running_processes_lower() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        return subprocess.check_output(
+            "tasklist /NH",
+            shell=True,
+            stderr=subprocess.DEVNULL
+        ).decode("utf-8", errors="ignore").lower()
+    except Exception:
+        return ""
+
+
 def is_antigravity_running():
     if os.name != "nt":
         return False
-    try:
-        out = subprocess.check_output(
-            'tasklist /FI "IMAGENAME eq Antigravity.exe" /NH',
-            shell=True,
-            stderr=subprocess.DEVNULL
-        ).decode("utf-8", errors="ignore")
-        return "antigravity.exe" in out.lower()
-    except Exception:
+    return "antigravity.exe" in _get_running_processes_lower()
+
+
+def are_agy_backend_processes_running():
+    if os.name != "nt":
         return False
+    procs = _get_running_processes_lower()
+    return any(p in procs for p in ("antigravity.exe", "language_server.exe", "language_server_windows_x64.exe"))
 
 
-def stop_antigravity_gracefully(timeout_sec=6.0):
-    """Zamyka Antigravity łagodnie, żeby zrzuciło WAL SQLite i app_storage.json, a w ostateczności wymusza."""
-    if os.name != "nt" or not is_antigravity_running():
+def stop_antigravity_gracefully(timeout_sec=8.0):
+    """Zamyka Antigravity i language_server łagodnie, żeby zrzuciły WAL SQLite i app_storage.json, a w razie potrzeby wymusza."""
+    if os.name != "nt" or not are_agy_backend_processes_running():
         return True
     try:
         subprocess.call(
@@ -107,22 +119,29 @@ def stop_antigravity_gracefully(timeout_sec=6.0):
 
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        if not is_antigravity_running():
-            time.sleep(0.4)
+        if not are_agy_backend_processes_running():
+            time.sleep(0.5)
             return True
         time.sleep(0.25)
 
-    try:
-        subprocess.call(
-            "taskkill /F /IM Antigravity.exe /T",
-            shell=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-        time.sleep(0.6)
-    except Exception:
-        pass
-    return not is_antigravity_running()
+    for img in ("Antigravity.exe", "language_server.exe", "language_server_windows_x64.exe"):
+        try:
+            subprocess.call(
+                f"taskkill /F /IM {img} /T",
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+        except Exception:
+            pass
+
+    force_deadline = time.time() + 2.5
+    while time.time() < force_deadline:
+        if not are_agy_backend_processes_running():
+            break
+        time.sleep(0.2)
+    time.sleep(0.4)
+    return not are_agy_backend_processes_running()
 
 
 def start_antigravity():
@@ -272,13 +291,41 @@ def _parse_pbtxt_annotation(txt: str):
     return is_pinned, title, last_view
 
 
-def _ensure_pbtxt_pinned(txt: str) -> str:
-    if re.search(r"\bpinned\s*:\s*true\b", txt):
-        return txt
-    if re.search(r"\bpinned\s*:\s*false\b", txt):
-        return re.sub(r"\bpinned\s*:\s*false\b", "pinned:true", txt)
-    sep = "  " if txt and not txt.endswith((" ", "\n")) else ""
-    return f"{txt}{sep}pinned:true\n"
+def _encode_json_safe(obj):
+    """Konwertuje pola binarne SQLite (bytes/BLOB) na format JSON-bezpieczny."""
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return {"__b64__": base64.b64encode(bytes(obj)).decode("ascii")}
+    if isinstance(obj, dict):
+        return {k: _encode_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_encode_json_safe(v) for v in obj]
+    return obj
+
+
+def _decode_json_safe(obj):
+    """Przywraca zakodowane pola binarne {'__b64__': ...} do obiektów bytes dla SQLite."""
+    if isinstance(obj, dict):
+        if len(obj) == 1 and "__b64__" in obj and isinstance(obj["__b64__"], str):
+            return base64.b64decode(obj["__b64__"])
+        return {k: _decode_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_decode_json_safe(v) for v in obj]
+    return obj
+
+
+def _ensure_pbtxt_pinned(txt: str, title: str = "") -> str:
+    res = txt or ""
+    if title and not re.search(r'\btitle\s*:\s*"', res):
+        escaped = title.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
+        if escaped:
+            sep = "  " if res and not res.endswith((" ", "\n")) else ""
+            res = f'title:"{escaped}"{sep}{res}'
+    if re.search(r"\bpinned\s*:\s*true\b", res):
+        return res
+    if re.search(r"\bpinned\s*:\s*false\b", res):
+        return re.sub(r"\bpinned\s*:\s*false\b", "pinned:true", res)
+    sep = "  " if res and not res.endswith((" ", "\n")) else ""
+    return f"{res}{sep}pinned:true\n"
 
 
 def get_pinned_chats_info(paths=None):
@@ -348,7 +395,7 @@ def _get_summaries_snapshot_data(paths, target_cids):
         placeholders = ",".join("?" * len(target_cids))
         cids_list = list(target_cids)
 
-        # Podagenci powiązani z przypiętym czatem
+        # Podagenci powiązani z przypiętym czatem (z obu tabel: conversation_parents i conversation_summaries)
         try:
             child_rows = conn.execute(
                 f"SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id IN ({placeholders})",
@@ -356,6 +403,16 @@ def _get_summaries_snapshot_data(paths, target_cids):
             ).fetchall()
             for r in child_rows:
                 extra_children[r["conversation_id"]] = r["parent_id"]
+        except Exception:
+            pass
+        try:
+            sub_rows = conn.execute(
+                f"SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id IN ({placeholders})",
+                cids_list
+            ).fetchall()
+            for r in sub_rows:
+                if r["parent_conversation_id"]:
+                    extra_children[r["conversation_id"]] = r["parent_conversation_id"]
         except Exception:
             pass
 
@@ -429,7 +486,8 @@ def _export_chat_summary_payload(paths, cid: str):
                FROM conversations_fts WHERE conversation_id = ?""",
             (cid,)
         ).fetchall()
-        payload["fts"] = [dict(r) for r in fts_rows]
+        payload["fts"] = [_encode_json_safe(dict(r)) for r in fts_rows]
+        payload["summary"] = _encode_json_safe(payload["summary"]) if payload["summary"] else None
     except Exception:
         pass
     finally:
@@ -516,7 +574,7 @@ def collect_config_tree_files(paths):
     return files_map
 
 
-def build_local_manifest(device_name="PC", app_version="1.4.0", include_scratch=True):
+def build_local_manifest(device_name="PC", app_version="1.4.1", include_scratch=True):
     paths = get_agy_paths()
     pinned_ids, pinned_order, annotations_raw, ann_meta = get_pinned_chats_info(paths)
     summaries_map, child_to_parent = _get_summaries_snapshot_data(paths, pinned_ids)
@@ -562,6 +620,7 @@ def build_local_manifest(device_name="PC", app_version="1.4.0", include_scratch=
             "title": title,
             "is_pinned": cid in pinned_ids,
             "parent_id": child_to_parent.get(cid, ""),
+            "has_summary": bool(s_row),
             "step_count": step_count,
             "last_modified_time": last_mod_str,
             "last_modified_epoch": effective_epoch,
@@ -648,11 +707,13 @@ def compute_sync_plan(local_manifest: dict, remote_manifest: dict):
             r_ep = float(rc.get("last_modified_epoch", 0.0))
             l_br = int(lc.get("brain_files", 0))
             r_br = int(rc.get("brain_files", 0))
+            l_sum = lc.get("has_summary", True)
+            r_sum = rc.get("has_summary", True)
 
-            if r_steps > l_steps:
+            if (not l_sum and r_sum) or r_steps > l_steps or (l_br == 0 and r_br > 0 and l_steps == r_steps):
                 pull_chats.append(cid)
                 pull_bytes += int(rc.get("db_size", 0)) + int(rc.get("brain_bytes", 0))
-            elif l_steps > r_steps:
+            elif (not r_sum and l_sum) or l_steps > r_steps or (r_br == 0 and l_br > 0 and l_steps == r_steps):
                 push_chats.append(cid)
                 push_bytes += int(lc.get("db_size", 0)) + int(lc.get("brain_bytes", 0))
             else:
@@ -903,6 +964,7 @@ def stream_sync_pack_tar(wfile, chat_ids, include_configs=True, include_scratch=
                             pass
 
             # 3. Przypięte czaty + ich pełne bazy, adnotacje, podsumowania i brain/
+            packed_cids = []
             for cid in chat_ids:
                 cid = cid.strip()
                 if not cid:
@@ -914,11 +976,21 @@ def stream_sync_pack_tar(wfile, chat_ids, include_configs=True, include_scratch=
                     snap_db = tmp_stage / f"{cid}.db"
                     if snapshot_sqlite(src_db, snap_db):
                         tw.add(str(snap_db), arcname=f"conversations/{cid}.db")
+                        try:
+                            snap_db.unlink()
+                        except Exception:
+                            pass
 
-                # 3b. Adnotacja <cid>.pbtxt
+                # 3b. Wiersze conversation_summaries.db (odczyt przed adnotacją, żeby znać tytuł zapasowy)
+                sum_payload = _export_chat_summary_payload(paths, cid)
+                sum_title = ""
+                if isinstance(sum_payload.get("summary"), dict):
+                    sum_title = str(sum_payload["summary"].get("title") or "")
+
+                # 3c. Adnotacja <cid>.pbtxt
                 ann_txt = annotations_raw.get(cid, "")
                 if cid in pinned_ids:
-                    ann_txt = _ensure_pbtxt_pinned(ann_txt)
+                    ann_txt = _ensure_pbtxt_pinned(ann_txt, title=sum_title)
                 if ann_txt:
                     ann_bytes = ann_txt.encode("utf-8")
                     ati = tarfile.TarInfo(name=f"annotations/{cid}.pbtxt")
@@ -926,20 +998,22 @@ def stream_sync_pack_tar(wfile, chat_ids, include_configs=True, include_scratch=
                     ati.mtime = int(time.time())
                     tw.addfile(ati, io.BytesIO(ann_bytes))
 
-                # 3c. chapter_titles/<cid>.pb
+                # 3d. chapter_titles/<cid>.pb
                 chap_file = paths["chapter_titles_dir"] / f"{cid}.pb"
                 if chap_file.is_file():
-                    tw.add(str(chap_file), arcname=f"chapter_titles/{cid}.pb")
+                    try:
+                        tw.add(str(chap_file), arcname=f"chapter_titles/{cid}.pb")
+                    except Exception:
+                        pass
 
-                # 3d. Wiersze conversation_summaries.db
-                sum_payload = _export_chat_summary_payload(paths, cid)
-                sum_bytes = json.dumps(sum_payload, ensure_ascii=False).encode("utf-8")
+                # 3e. Zapis podsumowań i FTS5 do JSON (z zakodowanymi blobami bytes -> __b64__)
+                sum_bytes = json.dumps(_encode_json_safe(sum_payload), ensure_ascii=False).encode("utf-8")
                 sti = tarfile.TarInfo(name=f"sync_summaries/{cid}.json")
                 sti.size = len(sum_bytes)
                 sti.mtime = int(time.time())
                 tw.addfile(sti, io.BytesIO(sum_bytes))
 
-                # 3e. Folder brain/<cid>/
+                # 3f. Folder brain/<cid>/
                 b_dir = paths["brain_dir"] / cid
                 if b_dir.is_dir():
                     for root, dirs, files in os.walk(b_dir):
@@ -960,6 +1034,18 @@ def stream_sync_pack_tar(wfile, chat_ids, include_configs=True, include_scratch=
                                 tw.add(str(fp), arcname=f"brain/{cid}/{rel_brain}")
                             except Exception:
                                 pass
+
+                packed_cids.append(cid)
+
+            # 4. Marker potwierdzający kompletność strumienia TAR (chroni przed cichym urwaniem)
+            done_bytes = json.dumps(
+                {"status": "ok", "chats": packed_cids, "count": len(packed_cids)},
+                ensure_ascii=False
+            ).encode("utf-8")
+            dti = tarfile.TarInfo(name="sync_complete.json")
+            dti.size = len(done_bytes)
+            dti.mtime = int(time.time())
+            tw.addfile(dti, io.BytesIO(done_bytes))
     finally:
         shutil.rmtree(tmp_stage, ignore_errors=True)
 
@@ -1080,12 +1166,17 @@ def _merge_summaries_into_local_db(paths, sync_sum_dir: Path, src_home: str, dst
 
         for jf in json_files:
             cid = jf.stem
-            data = read_json_safe(jf, {})
+            data = _decode_json_safe(read_json_safe(jf, {}))
             summary = data.get("summary")
             if summary and existing_cols:
                 row_dict = dict(summary)
                 raw_b64 = row_dict.pop("raw_summary_b64", None)
-                row_dict["raw_summary"] = base64.b64decode(raw_b64) if raw_b64 else None
+                if raw_b64 is not None and not isinstance(raw_b64, (bytes, bytearray)):
+                    row_dict["raw_summary"] = base64.b64decode(raw_b64)
+                elif isinstance(raw_b64, (bytes, bytearray)):
+                    row_dict["raw_summary"] = bytes(raw_b64)
+                elif "raw_summary" not in row_dict:
+                    row_dict["raw_summary"] = None
                 if "workspace_uris" in row_dict and isinstance(row_dict["workspace_uris"], str):
                     row_dict["workspace_uris"] = remap_path_text(row_dict["workspace_uris"], src_home, dst_home)
 
@@ -1124,8 +1215,8 @@ def _merge_summaries_into_local_db(paths, sync_sum_dir: Path, src_home: str, dst
                             fr.get("step_count", 0),
                             fr.get("last_step_created_at", ""),
                             fr.get("archived", 0),
-                            fr.get("user_step_byte_offsets", ""),
-                            fr.get("agent_step_byte_offsets", ""),
+                            fr.get("user_step_byte_offsets", b""),
+                            fr.get("agent_step_byte_offsets", b""),
                             fr.get("title", ""),
                             ws_val,
                             fr.get("project", ""),
@@ -1153,6 +1244,10 @@ def apply_staged_sync_pack(stage_dir: Path, include_configs=True, auto_restart_a
     def log_status(msg):
         if status_cb:
             status_cb(msg)
+
+    complete_marker = read_json_safe(stage_dir / "sync_complete.json", None)
+    if not isinstance(complete_marker, dict) or complete_marker.get("status") != "ok":
+        raise RuntimeError("Paczka synchronizacji z sieci została przerwana przed ukończeniem (brak znacznika kompletności) — przerwano bezpiecznie bez wprowadzania zmian.")
 
     paths = get_agy_paths()
     meta = read_json_safe(stage_dir / "manifest_meta.json", {})
@@ -1323,7 +1418,18 @@ def apply_staged_sync_pack(stage_dir: Path, include_configs=True, auto_restart_a
         # 4. Scalenie kolejności przypiętych czatów i projektów w app_storage.json
         r_pinned_order = meta.get("pinnedOrder", [])
         r_proj_order = meta.get("projectsOrder", [])
-        all_new_pinned = list(dict.fromkeys(r_pinned_order + imported_cids))
+        imported_pinned = [
+            cid for cid in imported_cids
+            if (stage_dir / "annotations" / f"{cid}.pbtxt").is_file()
+            and _parse_pbtxt_annotation((stage_dir / "annotations" / f"{cid}.pbtxt").read_text(encoding="utf-8", errors="ignore"))[0]
+        ]
+        raw_new_pinned = list(dict.fromkeys(r_pinned_order + imported_pinned))
+        all_new_pinned = [
+            cid for cid in raw_new_pinned
+            if (paths["conversations_dir"] / f"{cid}.db").is_file()
+            or (paths["annotations_dir"] / f"{cid}.pbtxt").is_file()
+            or (paths["brain_dir"] / cid).is_dir()
+        ]
 
         if all_new_pinned or r_proj_order:
             paths["app_roaming_dir"].mkdir(parents=True, exist_ok=True)

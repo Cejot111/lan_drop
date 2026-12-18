@@ -45,7 +45,7 @@ import agy_sync
 BROADCAST_PORT = 45454
 DEFAULT_HTTP_PORT = 50505
 APP_NAME = "LAN DROP"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 MAX_CONCURRENT_DOWNLOADS = 3
 FILE_SAVE_LOCK = threading.Lock()
 
@@ -782,7 +782,9 @@ class HttpFileHandler(BaseHTTPRequestHandler):
             except (ConnectionResetError, BrokenPipeError):
                 pass
             except Exception as e:
+                import traceback
                 print(f"[AGY SYNC] Blad strumieniowania paczki: {e}")
+                traceback.print_exc()
             return
 
         if req_path.startswith("/api/stream_folder/"):
